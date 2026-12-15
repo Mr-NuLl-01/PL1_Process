@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__, exports, fit
-from .analysis import Analysis, MapRun, metric, _safe
+from .analysis import Analysis, MapRun, metric, _safe, pooled_reference, source_indices
 
 
 def _json(path, payload):
@@ -20,7 +20,15 @@ def _json(path, payload):
                                     allow_nan=False) + "\n", encoding="utf-8")
 
 
-def write_trace(path, trace, dt):
+def _frame_tags(work):
+    """Only numerical acquisition indices, never raw filenames or comments."""
+    meta = work.dataset.metadata if work is not None else {}
+    if meta.get("frame_count", 1) > 1:
+        return {"frame_index_0based": meta["frame"], "frame_count": meta["frame_count"]}
+    return {}
+
+
+def write_trace(path, trace, dt, *, work=None):
     """Native ADC samples and aligned fit groups, one row per native bin.
 
     Model, observed count and residual are sums over the native bins in a
@@ -28,6 +36,10 @@ def write_trace(path, trace, dt):
     """
     cfg = trace["settings"]
     k = cfg["components"]
+    origin = source_indices(work)
+    compare = cfg.get("export_axis", False)
+    weighted = cfg.get("loss") == "measured_wls"
+    extra = (["export_time_ns"] if compare else []) + (["residual_over_sqrt_max_measured_1"] if weighted else [])
     with Path(path).open("w", encoding="utf-8-sig", newline="") as out:
         csv_out = csv.writer(out)
         csv_out.writerow(["native_bin", "time_ns", "raw_counts", "group_first",
@@ -37,9 +49,10 @@ def write_trace(path, trace, dt):
                           *[f"native_component_{i+1}_counts" for i in range(k)],
                           *[f"group_component_{i+1}_counts" for i in range(k)],
                           "group_background_counts", "in_background_window",
-                          "reference_expected_native_counts"])
+                          "reference_expected_native_counts", *extra, *origin])
         for i, count in enumerate(trace["raw"]):
             group = [""] * 6
+            diagnostics = [""] * len(extra)
             group_bg = ""
             in_ref = (cfg.get("background_start") is not None
                       and cfg["background_start"] <= i < cfg["background_stop"])
@@ -49,6 +62,11 @@ def write_trace(path, trace, dt):
                 j = (i - cfg["start"]) // cfg["rebin"]
                 group = [i, min(i + cfg["rebin"], cfg["stop"]), trace["time"][j],
                          trace["obs"][j], trace["model"][j], trace["residual"][j]]
+                n = len(trace["raw"])
+                diagnostics = ([i * dt * n / (n-cfg["rebin"])] if compare else [])
+                if weighted:
+                    residual = trace["residual"][j]
+                    diagnostics.append("" if residual is None else residual / max(1., trace["obs"][j])**.5)
                 parts = [trace["components"][c][j] for c in range(k)]
                 if b is not None:
                     group_bg = (group[1] - i) * b
@@ -57,15 +75,17 @@ def write_trace(path, trace, dt):
             background = "" if native is None else trace["values"]["background"]
             csv_out.writerow([i, i * dt, count, *group, native, native_residual, background,
                               *[trace["native_components"][c][i] for c in range(k)], *parts,
-                              group_bg, int(in_ref), b if in_ref else ""])
+                              group_bg, int(in_ref), b if in_ref else "", *diagnostics, *origin.values()])
 
 
-def write_point_table(path, trace):
+def write_point_table(path, trace, *, work=None):
     """Portable key/value parameter table tied to the exact trace source."""
     with Path(path).open("w", encoding="utf-8-sig", newline="") as stream:
         out = csv.writer(stream)
         out.writerow(["parameter", "value", "unit", "definition"])
         out.writerow(["source", trace["source"], "", "map = stored whole-image pixel; live = point fit"])
+        for name, value in source_indices(work).items():
+            out.writerow([name, value, "", "acquisition indices start at zero; counts give axis lengths"])
         out.writerow(["x", trace["center"][0], "pixels", "zero-based X"])
         out.writerow(["y", trace["center"][1], "pixels", "zero-based Y"])
         out.writerow(["support", " ".join(map(str, trace["bounds"])), "pixels", "inclusive x0 y0 x1 y1"])
@@ -107,10 +127,11 @@ def write_point_zip(path, work, trace):
     """Curve and parameter table together, with provenance and a digest."""
     with tempfile.TemporaryDirectory(prefix="pl1-trace-") as tmp:
         stage = Path(tmp)
-        write_trace(stage / "trace.csv", trace, work.dataset.bin_ns)
-        write_point_table(stage / "parameters.csv", trace)
-        _json(stage / "trace.json", {k: trace[k] for k in ("source", "center", "bounds",
-              "settings", "backend", "values", "reason", "note", "total", "background_check", "gate_check")})
+        write_trace(stage / "trace.csv", trace, work.dataset.bin_ns, work=work)
+        write_point_table(stage / "parameters.csv", trace, work=work)
+        details = {k: trace[k] for k in ("source", "center", "bounds", "settings", "backend",
+                   "values", "reason", "note", "total", "background_check", "gate_check")}
+        _json(stage / "trace.json", {**details, **source_indices(work)})
         files = sorted(stage.iterdir())
         sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out:
@@ -138,6 +159,7 @@ def mapped_file(analysis, destination, key, values, view=None):
         cmap=view.get("cmap", meta["palette"]), vmin=view.get("vmin"), vmax=view.get("vmax"),
         pixel_size_um=analysis.dataset.metadata.get("pixel_size_um"),
         categories=fit.categories(key) if not normalized else None,
+        **_frame_tags(analysis),
     )
 
 
@@ -145,14 +167,14 @@ def _record(analysis, run, arrays, display):
     meta = analysis.dataset.metadata
     record = {
         "software": "PL1 Process", "version": __version__,
-        "channel_index_0based": analysis.channel,
+        "channel_index_0based": analysis.channel, **_frame_tags(analysis),
         "channel_label": analysis.describe()["channels"][analysis.channel],
         "source_kind": "tdflim" if analysis.has_trace else "tiff",
         "shape_yxt": list(analysis.counts.shape) if analysis.has_trace else None,
         "shape_yx": [analysis.height, analysis.width],
         "axis": "rows Y from top, columns X from left, zero-based. Gate [start,stop) in native bins.",
         "source": {k: meta.get(k) for k in (
-            "synthetic", "file_version", "channel_ids", "series", "series_count",
+            "synthetic", "file_version", "channel_ids", "series", "series_count", "frame", "frame_count",
             "bin_ns", "tac_ns", "active_bins", "occupied_span", "pixel_size_um",
             "bounds_um", "warnings", "acquisition")},
         "arrays": {k: analysis.metric(k) for k in arrays},
@@ -168,7 +190,21 @@ def _record(analysis, run, arrays, display):
             "parameters": run.settings.dump(), "backend": run.result.backend,
             "note": run.result.note, "elapsed_seconds": run.seconds,
             "status_counts": dict(zip(codes.tolist(), counts.tolist())),
-            "model": "tail-only sum A_i exp(-t/tau_i) + B; Poisson counts; no IRF reconvolution",
+            "model": "tail-only sum A_i exp(-t/tau_i) + B; no IRF reconvolution",
+            "objective": ("minimize sum((measured-model)^2/max(measured,1)) on grouped counts; "
+                          "keep zero observations; wls_reduced divides by N-p. quality is Poisson "
+                          "deviance/(N-p) at this fit, NOT the objective. High-count comparison only."
+                          if run.settings.fit.loss == "measured_wls" else
+                          "Poisson count likelihood; quality is Poisson deviance/(N-p)."),
+            "export_axis": ({"formula": "Grouped amplitudes at the first fit sample are extrapolated to "
+                                        "ADC zero, then intensity-weighted on t_j = j*TAC/(M-1), M=full groups.",
+                             "label_step_ns": analysis.dataset.bin_ns * run.settings.fit.rebin
+                             * analysis.n / (analysis.n-run.settings.fit.rebin),
+                             "warning": "Not a corrected physical lifetime. Fast components can dominate "
+                                        "the extrapolation. origin_decades is the shift in log10 fast:slow "
+                                        "amplitude ratio. tau_export_se is a local delta-method diagnostic "
+                                        "from the joint covariance, not a guaranteed confidence interval."}
+                            if run.settings.fit.export_axis else None),
             "selection": ("strict: fixed requested order. bic: compare valid orders 1..K, "
                           "same counts, gate, rebin, dark constraint and spatial support. "
                           "D + p*log(N); N = decay groups plus one disjoint reference total if used. "
@@ -185,6 +221,7 @@ def _record(analysis, run, arrays, display):
             "time_origin": ("A_i is the fitted first native bin above B at the actual gate. "
                             "Alpha, fraction, tau_amp and tau_int can change with that origin. "
                             "Check a common tail gate for quantitative comparisons."),
+            "pooled_reference": pooled_reference(analysis.global_trace, run.settings.fit),
             "background_mode": run.settings.fit.background_mode,
             "background_units": ("B: counts/native bin over actual spatial support; fixed input: counts/pixel/native bin. "
                                  "Reference: one disjoint aggregate observation with mean B * reference width. "
@@ -212,7 +249,8 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
         arrays.update(extra)
     display = display or {}
     if figures is None:
-        figures = ("intensity", "tau_amp", "tau_int", "quality", "status")
+        figures = ("intensity", "tau_amp", "tau_int", "quality", "status",
+                   "tau_export_int", "wls_reduced", "tau_export_se", "origin_decades")
     for key, arr in arrays.items():
         if not re.fullmatch(r"[a-z0-9_]+", key):
             raise ValueError("无效的输出字段")
@@ -224,11 +262,14 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
             h = exports.histogram(arr, bins=bins)
             exports.export_histogram(dest / f"{key}_histogram.csv", h)
     metadata = _record(analysis, run, arrays, display)
+    if run:
+        from .protocol import recipe
+        _json(dest / "fit_recipe.json", recipe(analysis, run.settings))
     if comparison:
         metadata["reference_comparison"] = comparison
     if trace:
-        write_trace(dest / "trace.csv", trace, analysis.dataset.bin_ns)
-        write_point_table(dest / "trace_parameters.csv", trace)
+        write_trace(dest / "trace.csv", trace, analysis.dataset.bin_ns, work=analysis)
+        write_point_table(dest / "trace_parameters.csv", trace, work=analysis)
         metadata["trace"] = {k: trace[k] for k in (
             "source", "center", "bounds", "total", "values", "settings", "backend", "reason", "note",
             "background_check", "gate_check")}

@@ -22,16 +22,18 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 STATIC = ("index.html", "app.js", "plots.js", "style.css", "mark.svg",
-          "phasor.js", "phasor.css", "ffs.js")
+          "phasor.js", "phasor.css", "ffs.js", "protocol.js", "protocol.css", "textdata.js", "textdata.css")
 MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fit", "gating",
            "reader", "reference", "results", "server", "workspace", "tiff",
-           "distribution", "figures", "phasor", "ffs", "acquisition")
+           "distribution", "figures", "phasor", "ffs", "acquisition", "projection", "protocol", "textdata")
 DOCS = ("user-guide", "development", "format", "fitting", "exports",
-        "figures", "Phasor", "ffs", "acquisition", "quickstart")
+        "figures", "Phasor", "ffs", "acquisition", "quickstart", "frames", "protocol", "TXT")
 DOC_IMAGES = ("synthetic-intensity.png", "synthetic-lifetime.png",
               "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
               "synthetic-tiff-equivalent-phasor.png", "workspace-overview.png",
-              "synthetic-model-selection.png", "synthetic-missing-component.png")
+              "synthetic-model-selection.png", "synthetic-missing-component.png",
+              "synthetic-frames.png", "synthetic-txt-histogram.png",
+              "synthetic-txt-refit.png", "synthetic-protocol.png")
 ARCHIVES = {
     "python-3.12.10-embed-amd64.zip": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     "numpy-2.3.5-cp312-cp312-win_amd64.whl": "86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa",
@@ -191,7 +193,7 @@ def add_instructions(folder, executable):
         f"PL1 Process {__version__}  |  Windows x64  |  CPU\n\n"
         f"1. 将整个 ZIP 解压到本地普通目录，双击 {executable}。不要只拖出单个程序。\n"
         "2. 等待本机工作台打开。没有自动打开时，将终端中的 127.0.0.1 地址完整复制到 Edge。\n"
-        "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）或单页数值 TIFF。\n"
+        "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）、单页数值 TIFF 或设备 TXT。\n"
         "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
         "5. 结束时点文件 → 退出。使用说明：双击 docs/manual.html（离线）或阅读 docs/user-guide.md。\n\n"
         "绿色 B 线可在即时曲线拖动。三指数默认同窗择优；只测三阶请选固定三指数。\n"

@@ -24,6 +24,7 @@ _RAW = (".iss-tdflim", ".tdflim")
 _MAX_XML = 2 << 20
 _MAX_SETUP = 8 << 20
 _MAX_PLANE = 2 << 30
+_MAX_PIXELS = 4096 * 4096  # derived maps can dwarf a short histogram
 _MAX_PAYLOAD = 32 << 30
 _CHUNK = 4 << 20
 _PARAMS = {
@@ -41,7 +42,7 @@ class FormatError(ValueError):
 
 @dataclass
 class Dataset:
-    """One acquisition/series. Channel and spatial indices are zero based."""
+    """One XY plane. Series, frame, channel and spatial indices are zero based."""
 
     counts: np.ndarray  # C,Y,X,H; original integer counts
     time_ns: np.ndarray  # H; left edges, not bin centers
@@ -180,19 +181,21 @@ def _spatial(root: ET.Element, width: int, height: int, warnings: list[str]):
     return None, None
 
 
-def _read_plane(archive, info, dimensions, version, series):
-    """Stream the entire member for CRC, retaining just the selected series."""
-    nt, nc, ny, nx, nh = dimensions
+def _read_plane(archive, info, dimensions, version, block):
+    """Check the full CRC, retaining one XY block (one frame OR one series)."""
+    blocks, nc, ny, nx, nh = dimensions
     dtype = np.dtype("<u2" if version == 1 else "<u4")
     record = nh if version == 1 else nh + 2
     length = nc * ny * nx * record * dtype.itemsize
-    if nt * length != info.file_size:
-        raise FormatError(f"计数区长度不符：需要 {nt * length} 字节，实际 {info.file_size}。")
-    if length > _MAX_PLANE or info.file_size > _MAX_PAYLOAD:
-        raise FormatError("单时刻数据超过 2 GiB 或解压总量超过 32 GiB，请拆分采集文件。")
+    if length > _MAX_PLANE or max(blocks * length, info.file_size) > _MAX_PAYLOAD:
+        raise FormatError("单平面数据超过 2 GiB 或解压总量超过 32 GiB，请拆分采集文件。")
+    if ny * nx > _MAX_PIXELS:
+        raise FormatError("单平面超过 1,677 万像素，请分块后再导入。")
+    if blocks * length != info.file_size:
+        raise FormatError(f"计数区长度不符：需要 {blocks * length} 字节，实际 {info.file_size}。")
     pixels = np.empty((nc, ny, nx, record), dtype=dtype)
     view = memoryview(pixels).cast("B")
-    first = series * length
+    first = block * length
     end = first + length
     done = 0
     with archive.open(info) as handle:
@@ -265,16 +268,26 @@ def _occupied_span(counts):
     return None if (lo == 0 and hi == n) else [lo, hi]
 
 
-def _open(archive, series, setup, warnings):
+def _index(value, name):
+    if not isinstance(value, (bool, np.bool_)):
+        try:
+            return operator.index(value)
+        except TypeError:
+            pass
+    raise FormatError(f"{name}索引必须是从 0 开始的整数。")
+
+
+def _open(archive, series, frame, setup, warnings):
     root = _core(archive)
     version = 1 if root.find("FileVersion") is None else _integer(root, "FileVersion/iVersionNumber")
     if version not in (1, 2):
         raise FormatError(f"不支持的 TDFlim 版本：{version}")
-    if _integer(root, "Dimensions/FrameCount", "1") != 1:
-        raise FormatError("当前支持单平面扫描，不自动拼接多帧数据。")
-    if _text(root, "IssImageSettings/FrameScanPlane", "XY").upper() != "XY":
+    nf = _integer(root, "Dimensions/FrameCount", "1")
+    plane_key = "IssImageSettings/FrameScanPlane"
+    if _text(root, plane_key, "XY").upper() != "XY":
         raise FormatError("当前仅支持 XY 平面。")
-    if root.find("ExtraDimensions/*") is not None:
+    if any(len(node) or (node.text or "").strip() or node.attrib
+           for node in root.findall("ExtraDimensions")):
         raise FormatError("含有未解析的额外维度，请导出单平面数据。")
     nt, nc, ny, nx = (
         _integer(root, f"Dimensions/{key}")
@@ -285,6 +298,17 @@ def _open(archive, series, setup, warnings):
         raise FormatError("不支持该 ADC 分辨率或通道数。")
     if not 0 <= series < nt:
         raise FormatError(f"时间序列索引应为 0 到 {nt - 1}。")
+    if not 0 <= frame < nf:
+        raise FormatError(f"帧索引应为 0 到 {nf - 1}。")
+    if nf > 1:
+        # Only this frame-major layout has independent pixel-for-pixel
+        # confirmation. Length alone cannot tell F,C,T permutations apart.
+        fields = {"TimeSeriesCount", "ChannelCount", "FrameCount", "FrameHeight", "FrameWidth"}
+        if (version != 1 or nt != 1 or nc != 1 or root.find(plane_key) is None
+                or len(root.findall("Dimensions")) != 1
+                or any(e.tag not in fields or len(e) for e in root.findall("Dimensions/*"))):
+            raise FormatError("多帧仅支持明确标注 XY 的 v1 单时刻、单通道数据；不猜测额外轴的顺序。")
+        warnings.append(f"当前为第 {frame+1}/{nf} 帧，只分析这一帧。帧号是存储次序，不代表 Z 坐标或时间。")
     if nt > 1:
         warnings.append(f"仅读取时间序列 {series+1}/{nt}，不累加其他时刻。")
     tac = _number(root, "PhotonCountingSettings/TacTimeRange")
@@ -314,7 +338,9 @@ def _open(archive, series, setup, warnings):
         if not any(math.isclose(tac, value, rel_tol=1e-4) for value in candidates):
             warnings.append("SET 的 TAC 范围与主文件不同，按 Core.xml 读取。")
     info = _member(archive, "data/PrimaryDecayData.bin")
-    counts, preview = _read_plane(archive, info, (nt, nc, ny, nx, nh), version, series)
+    # One of nt and nf is guaranteed to be one, never infer cross-axis strides.
+    blocks, selected = (nf, frame) if nf > 1 else (nt, series)
+    counts, preview = _read_plane(archive, info, (blocks, nc, ny, nx, nh), version, selected)
     active = _active_bins(counts, setup) if len(warnings) == warnings_before_set else None
     occupied = _occupied_span(counts) if active is None else None
     if occupied:
@@ -324,20 +350,23 @@ def _open(archive, series, setup, warnings):
     time_ns.flags.writeable = False
     metadata = {
         "file_version": version, "series": series, "series_count": nt,
+        "frame": frame, "frame_count": nf,
         "channel_ids": ids, "bin_ns": dt, "tac_ns": tac, "macro_clock_hz": macro,
         "pixel_size_um": pixels, "bounds_um": bounds, "set_parameters": setup,
         "active_bins": active, "occupied_span": occupied,
-        "acquisition": acquisition_info(root, setup, shape=(nt,nc,ny,nx,nh), series=series),
+        "acquisition": acquisition_info(root, setup, shape=(nt,nc,ny,nx,nh), series=series,
+                                        frame=frame, frame_count=nf),
         "warnings": warnings, "synthetic": root.findtext("PL1Synthetic") == "true",
     }
     return Dataset(counts, time_ns, dt, names, metadata, preview)
 
 
 def load_dataset(
-    path: str | Path, set_path: str | Path | None = None, *, series: int = 0
+    path: str | Path, set_path: str | Path | None = None, *, series: int = 0, frame: int = 0
 ) -> Dataset:
     """Read an ISS archive, optionally cross-checking an adjacent/explicit SET.
 
+    Select a zero-based series or frame (not a depth or an integrated count).
     A SET alone is not an acquisition: passing one resolves a same-stem raw
     file. Missing sidecars are OK. Malformed or mismatched metadata never
     change the shape, channel order or timing taken from the raw file.
@@ -366,6 +395,6 @@ def load_dataset(
         warnings.append("未找到同名 SET，仅按 Core.xml 读取。")
     try:
         with zipfile.ZipFile(path) as archive:
-            return _open(archive, operator.index(series), setup, warnings)
+            return _open(archive, _index(series, "时间序列"), _index(frame, "帧"), setup, warnings)
     except (zipfile.BadZipFile, ET.ParseError, zlib.error, UnicodeError, EOFError) as exc:
         raise FormatError("无法读取 ISS 容器：请检查 ZIP、CRC、XML 编码或文件完整性。") from exc

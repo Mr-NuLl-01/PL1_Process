@@ -104,6 +104,13 @@ label,.label {font-weight:500;color:var(--second);font-size:12.5px}
 label>input,label>select {margin-top:6px}
 .row,fieldset>.row {display:flex;align-items:center;gap:10px}
 .row>label {min-width:0;flex:1}
+#frame-caption {font-size:12px;color:var(--accent-ink)}
+.frame-stepper {display:grid;grid-template-columns:var(--field-h) 1fr var(--field-h);gap:5px}
+.frame-stepper button {background:var(--wash);color:var(--accent-ink)}
+.frame-stepper button:enabled:hover {background:#dde4ff}
+#frame-prev i {transform:rotate(180deg)}
+#frame-index {text-align:center;appearance:textfield}
+#frame-index::-webkit-inner-spin-button {display:none}
 .separator {height:1px;background:var(--hair);margin:17px 0 13px}
 .gate-row {gap:6px}
 .gate-row label {position:relative}

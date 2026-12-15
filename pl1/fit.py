@@ -1,4 +1,4 @@
-"""Batched, tail-only Poisson fits for time-resolved photon histograms.
+"""Batched, tail-only Poisson and measured-count WLS fits for time-resolved photon histograms.
 
 The CPU and optional CUDA paths run the same float64 model, optimizer and
 acceptance criteria. See docs/fitting.md for the amplitude/time conventions.
@@ -13,6 +13,8 @@ from numbers import Integral
 from typing import Callable
 
 import numpy as np
+
+from . import projection
 
 STATUS = {
     0: "有效",
@@ -63,6 +65,11 @@ class FitConfig:
     # Strict by default for existing scripts. With 'bic', components is a
     # ceiling: lower orders compete only on the identical Poisson counts.
     model_choice: str = "strict"
+    # Measurement-weighted LM is a comparison model for high-count traces;
+    # the Poisson likelihood remains the default and the only BIC path.
+    loss: str = "poisson"
+    # Optional, derived export-axis comparison. Keep native statistics intact.
+    export_axis: bool = False
 
     @property
     def background_mode(self) -> str:
@@ -84,6 +91,13 @@ class FitConfig:
         """
         order = 1 if self.model_choice == "bic" else self.components
         return 2*order + int(self.background is None) + 1
+
+
+def validate_loss(loss, choice):
+    if loss not in ("poisson", "measured_wls"):
+        raise ValueError("目标函数须为 poisson 或 measured_wls")
+    if loss == "measured_wls" and choice != "strict":
+        raise ValueError("实测加权 LM 仅用于固定阶数的独立对照。需要 BIC 选阶请切换到 Poisson。")
 
 
 def validate_background(cfg: FitConfig, n_bins: int, active=None, *, check_overlap=True):
@@ -142,6 +156,7 @@ class PointResult:
 
 @dataclass(frozen=True)
 class _Grid:
+    n_bins: int
     stop: int
     n: int
     left: np.ndarray
@@ -168,6 +183,13 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         raise ValueError("请选择 cpu、cuda 或 auto")
     if cfg.model_choice not in ("strict", "bic"):
         raise ValueError("指数阶数策略须为 strict 或 bic")
+    validate_loss(cfg.loss, cfg.model_choice)
+    if not isinstance(cfg.export_axis, bool):
+        raise ValueError("export_axis 必须是布尔值")
+    if cfg.export_axis:
+        if cfg.model_choice != "strict":
+            raise ValueError("导出轴对照请用固定阶数。")
+        projection.validate_axis(cfg.start, stop, cfg.rebin, n_bins)
     if not isfinite(cfg.dt_ns) or cfg.dt_ns <= 0:
         raise ValueError("原始时间分辨率必须为正数（ns/道）")
     if not isfinite(cfg.min_counts) or cfg.min_counts < 0:
@@ -182,7 +204,7 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
     if left.size < cfg.minimum_groups:
         raise ValueError(f"时间合并后仅 {left.size} 点，当前模型至少需要 {cfg.minimum_groups} 点")
     widths = np.minimum(n - left, cfg.rebin).astype(np.float64)
-    return _Grid(stop, n, left, widths, left + (widths - 1) * .5, lo, hi, p)
+    return _Grid(n_bins, stop, n, left, widths, left + (widths - 1) * .5, lo, hi, p)
 
 
 def _bin(y: np.ndarray, grid: _Grid, cfg: FitConfig) -> np.ndarray:
@@ -195,7 +217,7 @@ def _bin(y: np.ndarray, grid: _Grid, cfg: FitConfig) -> np.ndarray:
 
 # Parameters are logs of [A1,...Ak,tau1,...tauk,(B)]. A is the first
 # original-bin count above background at the start of the selected tail.
-def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False, *, reference=False):
+def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False, *, reference=False, curvature=False):
     k = cfg.components
     pars = xp.exp(theta)
     q = cfg.dt_ns / pars[:, k:2*k, None]
@@ -209,7 +231,10 @@ def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False, *, referen
             # s(z)=z/(exp(z)-1), in a form that stays finite for large z.
             def s(z):
                 return z * xp.exp(-z) / (-xp.expm1(-z))
-            x += s(q) - s(v)
+            sq, sv = s(q), s(v)
+            x += sq - sv
+            if curvature:
+                variance = sq*(q+sq) - sv*(v+sv)
     if reference:
         # A single disjoint aggregate observation with expectation n_ref * B.
         # No extrapolated signal, and no contribution to the decay time axis.
@@ -225,7 +250,13 @@ def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False, *, referen
     terms = [signal, signal * x]
     if cfg.background is None:
         terms.append(bg)
-    return mu, xp.concatenate(terms, axis=1)
+    jac = xp.concatenate(terms, axis=1)
+    if not curvature:
+        return mu, jac
+    # d²S/d(log tau)² = S (mean² - mean + variance) of lag/τ
+    # under this group's own geometric weights, including short groups.
+    second = signal * (x*x - x + (variance if cfg.rebin > 1 else 0.))
+    return mu, jac, second
 
 
 def _seed(y, grid: _Grid, cfg: FitConfig, scales, fractions, reference=None):
@@ -268,6 +299,71 @@ def _fisher(xp, y, mu, jac, refine=False):
     return score, info
 
 
+def _measured_normal(xp, y, mu, jac):
+    """Normal equations with frozen measured variances max(y, 1).
+
+    A zero observation participates with unit variance; it never disappears.
+    The inverse normal matrix is a local curvature diagnostic only, not the
+    sampling covariance of a sparse histogram with random observed weights.
+    """
+    weighted = jac / xp.maximum(y, 1.)[:, None, :]
+    score = (weighted @ (y - mu)[..., None])[..., 0]
+    return score, weighted @ jac.swapaxes(1, 2)
+
+
+def _measured_profile(xp, y, signal, widths, jac=None):
+    """Eliminate B exactly at *each* LM step in measured WLS.
+
+    The group width is also the exposure of the disjoint dark observation.
+    For B>0, project derivatives off the whitened width column; otherwise
+    differentiate on the constrained face B=0. This removes the spurious
+    convergence of a multiplicative background update near a boundary.
+    """
+    weight = widths / xp.maximum(y, 1.)
+    denom = (widths * weight).sum(1)
+    b = xp.maximum(0., ((y-signal) * weight).sum(1) / denom)
+    mu = signal + b[:, None] * widths
+    if jac is None:
+        return mu, b
+    along = (jac @ weight[..., None])[..., 0] / denom[:, None]
+    projection = xp.where((b > 0)[:, None], along, 0.)
+    return mu, b, jac - projection[:, :, None] * widths
+
+
+def _newton_step_matrix(xp, y, mu, raw_jac, second, h, scale, fixed, score, cfg):
+    """Use local residual curvature only when safe for the free parameters.
+
+    For nearly overlapping decays Gauss–Newton can converge extremely slowly,
+    even with a small score. Correct the search direction, never the objective
+    or the covariance reported to the user. For a profiled WLS intercept the
+    Gauss–Newton part is already projected, and the residual curvature uses
+    the unprojected derivatives (residual orthogonal to free intercept).
+    In the Poisson restart, B is additive, with zero second derivative.
+    """
+    k = cfg.components
+    near = xp.max(xp.abs(score), axis=1) < .25
+    wls = cfg.loss == "measured_wls"
+    residual = (y - mu) / (xp.maximum(y, 1.) if wls else mu)
+    if wls:
+        exact = h.copy()
+    else:
+        scaled = raw_jac / mu[:, None, :] / scale[:, :, None]
+        exact = (scaled * y[:, None, :]) @ scaled.swapaxes(1, 2)
+    deriv = (raw_jac @ residual[:, :, None])[..., 0]
+    dtt = (second @ residual[:, :, None])[..., 0]
+    i = xp.arange(k)
+    exact[:, i, i] -= deriv[:, :k] / scale[:, :k]**2
+    exact[:, k+i, k+i] -= dtt / scale[:, k:2*k]**2
+    cross = deriv[:, k:2*k] / (scale[:, :k] * scale[:, k:2*k])
+    exact[:, i, k+i] -= cross
+    exact[:, k+i, i] -= cross
+    exact = xp.where(fixed[:, :, None] | fixed[:, None, :], h, exact)
+    finite = xp.isfinite(exact).all(axis=(1, 2))
+    trial = xp.where((near & finite)[:, None, None], exact, h)
+    safe = xp.linalg.eigvalsh(trial)[:, 0] > 1.e-10
+    return xp.where(safe[:, None, None], trial, h)
+
+
 def _check(cancel):
     if cancel is not None and cancel():
         raise FitCancelled("拟合已取消")
@@ -304,28 +400,35 @@ def _profile_background(xp, y, signal, widths, current):
     return xp.where(at_zero, 0., b)
 
 
-def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False):
-    """Damped Fisher scoring, with an optional linear background coordinate.
+def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False, polish=False,
+                 zero_face=False):
+    """Damped Fisher scoring or WLS LM, with optional additive B.
 
     For sparse tails the log B step can stall as B tends to zero. In the
     alternative search we use a projected additive step for B, including
     its one-sided score at the boundary. The model, likelihood and reported
-    Fisher errors are the same as for the multiplicative search.
+    local error diagnostic are the same as for the multiplicative search.
     """
     k = cfg.components
     with_ref = cfg.background_width > 0
+    wls = cfg.loss == "measured_wls"
     left = xp.asarray(np.r_[grid.left, 0] if with_ref else grid.left, dtype=xp.float64)
     widths = xp.asarray(np.r_[grid.widths, cfg.background_width] if with_ref else grid.widths)
-    low = xp.full(grid.p, np.log(1.e-12))
-    high = xp.full(grid.p, np.log(1.e30))
+    profile = wls and cfg.background is None
+    if zero_face and (not profile or with_ref):
+        raise ValueError("A zero-face trial requires a free WLS intercept without a reference.")
+    control = replace(cfg, background=0.) if profile else cfg
+    dim = grid.p - int(profile)
+    low = xp.full(dim, np.log(1.e-12))
+    high = xp.full(dim, np.log(1.e30))
     low[k:2*k] = np.log(grid.lo)
     high[k:2*k] = np.log(grid.hi)
-    theta = xp.clip(xp.asarray(seed), low, high)
+    theta = xp.clip(xp.asarray(seed[:, :dim]), low, high)
     total = y.sum(1)
     sat = (y * xp.log(xp.maximum(y, 1.e-150))).sum(1) - total
-    diag = xp.eye(grid.p)[None, :, :]
+    diag = xp.eye(dim)[None, :, :]
     done = xp.zeros(len(y), dtype=bool)
-    damping = xp.full(len(y), .01)
+    damping = xp.full(len(y), 1.e-6 if polish else .01)
     for iteration in range(cfg.max_iter):
         if iteration % 4 == 0:
             _check(cancel)
@@ -333,48 +436,90 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False):
         if not active.size:
             break
         yp, th = y[active], theta[active]
-        mu, jac = _model(xp, th, left, widths, cfg, True, reference=with_ref)
-        if linear_floor and cfg.background is None:
+        use_newton = k > 1 and ((wls and iteration >= 12) or polish)
+        if use_newton:
+            mu, jac, second = _model(xp, th, left, widths, control, True,
+                                     reference=with_ref, curvature=True)
+            raw_jac = jac
+        else:
+            mu, jac = _model(xp, th, left, widths, control, True, reference=with_ref)
+        if profile and not zero_face:
+            mu, _, jac = _measured_profile(xp, yp, mu, widths, jac)
+        elif linear_floor and cfg.background is None:
             jac[:, -1] = widths
-        score, info = _fisher(xp, yp, mu, jac, refine=iteration >= 14)
+        if wls:
+            score, info = _measured_normal(xp, yp, mu, jac)
+        else:
+            score, info = _fisher(xp, yp, mu, jac, refine=iteration >= 14)
         scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2), 1.e-16))
         h = info / (scale[:, :, None] * scale[:, None, :])
         g = score / scale
         fixed = ((th <= low + 1.e-10) & (g < 0)) | ((th >= high - 1.e-10) & (g > 0))
         g = xp.where(fixed, 0., g)
         h = xp.where(fixed[:, :, None] | fixed[:, None, :], diag, h)
+        if use_newton:
+            h = _newton_step_matrix(xp, yp, mu, raw_jac, second, h, scale, fixed, g, cfg)
         lam = damping[active]
         step = xp.linalg.solve(h + lam[:, None, None] * diag, g[..., None])[..., 0] / scale
         # Limit individual log steps, especially a background tending to 0.
         proposal = xp.clip(th + xp.clip(step, -1.5, 1.5), low, high)
-        if linear_floor and cfg.background is None:
+        if linear_floor and control.background is None:
             rate = xp.exp(th[:, -1]) + step[:, -1]
             proposal[:, -1] = xp.log(xp.clip(rate, 1.e-12, 1.e30))
-        trial = _model(xp, proposal, left, widths, cfg, reference=with_ref)
-        # Improvement in the negative log likelihood; constants cancel.
-        improvement = ((mu - trial) + yp * (xp.log(trial) - xp.log(mu))).sum(1)
+        trial = _model(xp, proposal, left, widths, control, reference=with_ref)
+        if profile and not zero_face:
+            trial, _ = _measured_profile(xp, yp, trial, widths)
+        if wls:
+            # Difference of squared errors, avoiding subtraction of two
+            # nearly equal whole-frame objectives close to convergence.
+            improvement = ((mu - trial) * (mu + trial - 2*yp) / xp.maximum(yp, 1.)).sum(1)
+        elif polish:
+            # Small updates near a stationary point: take the log of the
+            # ratio directly rather than subtracting two nearly equal logs.
+            delta = trial - mu
+            ratio = delta/mu
+            logratio = xp.where(ratio > -.5, xp.log1p(xp.maximum(-.5, ratio)),
+                                xp.log(trial) - xp.log(mu))
+            improvement = (-delta + yp * logratio).sum(1)
+        else:
+            improvement = ((mu - trial) + yp * (xp.log(trial) - xp.log(mu))).sum(1)
         accept = improvement >= 0
         theta[active] = xp.where(accept[:, None], proposal, th)
         damping[active] = xp.clip(xp.where(accept, lam * .33, lam * 6), 1.e-10, 1.e12)
         # Demand a small standardized score, not just a tiny damped step.
-        done[active] = xp.max(xp.abs(g), axis=1) < 2.e-5
+        done[active] = xp.max(xp.abs(g), axis=1) < (1.e-6 if wls or polish else 2.e-5)
     if cfg.background is None:
         signal = _model(xp, theta, left, widths, replace(cfg, background=0.), reference=with_ref)
-        b = _profile_background(xp, y, signal, widths, xp.exp(theta[:, -1]))
+        if wls:
+            _, b = _measured_profile(xp, y, signal, widths)
+            if zero_face:
+                # A signal-only stationary point qualifies for the free
+                # problem only if the exact one-sided B score is nonpositive.
+                # The full Jacobian below still includes the B column.
+                done &= b == 0
+            theta = xp.concatenate([theta, xp.zeros((len(y), 1))], axis=1)
+        else:
+            b = _profile_background(xp, y, signal, widths, xp.exp(theta[:, -1]))
         # Keep a finite tangent for the local Fisher diagnostic; publish the
         # constrained zero, not the 1e-12 numerical log-coordinate sentinel.
         theta[:, -1] = xp.log(xp.maximum(b, 1.e-12))
     mu, jac = _model(xp, theta, left, widths, cfg, True, reference=with_ref)
     if cfg.background is None:
         mu = xp.where((b == 0)[:, None], signal, mu)
-    final_score, info = _fisher(xp, y, mu, jac)
+    final_score, info = (_measured_normal(xp, y, mu, jac) if wls
+                         else _fisher(xp, y, mu, jac))
     if cfg.background is None:
         # A large move to the conditional optimum must not disguise an
         # unconverged signal fit. Check signal directions after refinement.
         sig_scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2)[:, :2*k], 1.e-16))
         done &= xp.max(xp.abs(final_score[:, :2*k]) / sig_scale, axis=1) < 2.e-4
     dev = 2 * xp.maximum(0., sat + (mu - y * xp.log(mu)).sum(1))
-    packed = xp.concatenate((theta, dev[:, None], done[:, None], info.reshape(len(y), -1)), axis=1)
+    objective = (((y - mu)**2 / xp.maximum(y, 1.)).sum(1) if wls else dev)
+    fields = [theta, objective[:, None], done[:, None], info.reshape(len(y), -1)]
+    if wls:
+        # D is still reported at the WLS estimate, not used for optimization.
+        fields.append(dev[:, None])
+    packed = xp.concatenate(fields, axis=1)
     return packed if xp is np else xp.asnumpy(packed)
 
 
@@ -479,6 +624,30 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
             other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg,
                                  cancel, linear_floor=True)
             best[retry] = _choose(best[retry], other, grid.p)
+        # Polish only the still-unconverged rows. Keep every previously
+        # accepted fit unchanged. This restart uses the current best signal,
+        # an additive intercept at the nonnegative boundary and the true
+        # (guarded) local curvature. No extra iterations for tiny debug runs.
+        unfinished = (best[:, grid.p+1] == 0) & np.isfinite(best).all(1)
+        if cfg.max_iter >= 12 and np.any(unfinished):
+            _check(cancel)
+            improved = _solve_batch(xp, target[xp.asarray(unfinished)],
+                                    best[unfinished, :grid.p], grid, cfg, cancel,
+                                    linear_floor=True, polish=True)
+            best[unfinished] = _choose(best[unfinished], improved, grid.p)
+            if cfg.loss == "measured_wls" and cfg.background is None and not cfg.background_width:
+                # The profiled objective changes curvature at B=0. A nearly
+                # tangent search can zigzag across that boundary. On unresolved
+                # rows only, test the face directly. No solved fit is touched,
+                # and a better-looking but KKT-infeasible face is never used.
+                retry = np.flatnonzero((best[:, grid.p+1] == 0) & np.isfinite(best).all(1))
+                if retry.size:
+                    _check(cancel)
+                    face = _solve_batch(xp, target[xp.asarray(retry)], best[retry, :grid.p],
+                                        grid, cfg, cancel, polish=True, zero_face=True)
+                    ok = (face[:, grid.p+1] == 1) & np.isfinite(face).all(1)
+                    ok &= face[:, grid.p] <= best[retry, grid.p]
+                    best[retry[ok]] = face[ok]
     return best
 
 
@@ -495,17 +664,18 @@ def cuda_status() -> tuple[bool, str]:
         t = np.arange(200) * cfg.dt_ns
         sample = .8 + 60 * np.exp(-t / 1.1) + 9 * np.exp(-t / 6.)
         y = _bin(np.stack((sample, sample * 1.3)), grid, cfg)
-        ref = _fit_batch(np, y, grid, cfg, None)
-        with cupyx.errstate(linalg="raise"):
-            gpu = _fit_batch(cp, y, grid, cfg, None)
-        if not (np.all(gpu[:, grid.p + 1]) and
-                np.allclose(ref[:, :grid.p], gpu[:, :grid.p], rtol=5.e-4, atol=5.e-4)):
-            return False, "CUDA 双指数校验未通过"
+        for comparison in (cfg, replace(cfg, loss="measured_wls")):
+            ref = _fit_batch(np, y, grid, comparison, None)
+            with cupyx.errstate(linalg="raise"):
+                gpu = _fit_batch(cp, y, grid, comparison, None)
+            if not (np.all(gpu[:, grid.p + 1]) and
+                    np.allclose(ref[:, :grid.p], gpu[:, :grid.p], rtol=5.e-4, atol=5.e-4)):
+                return False, f"CUDA 双指数校验未通过（{comparison.loss}）"
         props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
         model = props.get("name", "NVIDIA GPU")
         if isinstance(model, bytes):
             model = model.decode("utf-8", errors="replace")
-        return True, f"CUDA · {model} · CuPy CPU/GPU 数值自检通过"
+        return True, f"CUDA · {model} · CuPy CPU/GPU 双指数自检通过（Poisson + WLS）"
     except ImportError:
         return False, "未安装可用的 CuPy / CUDA 运行库"
     except Exception as exc:
@@ -516,8 +686,11 @@ def available_backends() -> tuple[str, ...]:
     return ("cpu", "cuda") if cuda_status()[0] else ("cpu",)
 
 
-def _empty(size: int, k: int, choice: str = "strict"):
-    fields = ["tau_amp", "tau_int", "background", "quality", "counts", "bic"]
+def _empty(size: int, k: int, choice: str = "strict", loss: str = "poisson", export_axis: bool = False):
+    fields = ["tau_amp", "tau_int", "background", "quality", "counts",
+              "wls_reduced" if loss == "measured_wls" else "bic"]
+    if export_axis:
+        fields.extend(["tau_export_int", "origin_decades", "tau_export_se"])
     fields += [f"{key}_{i+1}" for i in range(k) for key in ("amp", "tau", "tau_se")]
     out = {key: np.full(size, np.nan) for key in fields}
     out["status"] = np.full(size, 7, dtype=np.int16)
@@ -538,9 +711,9 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     """Classify identifiability and compute weighted summaries on the host."""
     k, p = cfg.components, grid.p
     pars = np.exp(result[:, :p])
-    dev = result[:, p]
+    dev = result[:, -1 if cfg.loss == "measured_wls" else p]
     done = result[:, p + 1].astype(bool)
-    info = result[:, p+2:].reshape(-1, p, p)
+    info = result[:, p+2:p+2+p*p].reshape(-1, p, p)
     finite = np.isfinite(result).all(1)
     info[~finite] = np.eye(p)
     scale = np.sqrt(np.maximum(np.diagonal(info, axis1=1, axis2=2), 1.e-30))
@@ -569,11 +742,26 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     keep = status == 0
     ix = indices[keep]
     out["valid"][ix] = True
+    if cfg.export_axis:
+        # Derivatives match the UNSORTED solver order. Use the full local
+        # covariance (not a sum of marginal lifetime errors). At a boundary
+        # this is a tangent diagnostic only; see the extrapolation warning.
+        mean, span, grad = projection._project(
+            pars[keep, :k], pars[keep, k:2*k], start=cfg.start, rebin=cfg.rebin,
+            dt_ns=cfg.dt_ns, n_bins=grid.n_bins,
+        )
+        out["tau_export_int"][ix] = mean
+        out["origin_decades"][ix] = span
+        score = np.einsum("bi,bij->bj", grad/scale[keep, :2*k], vec[keep, :2*k, :])
+        out["tau_export_se"][ix] = np.sqrt(np.sum(score**2/eigen[keep], axis=1))
     a, tau, err = a[keep], tau[keep], err[keep]
     out["background"][ix] = bg[keep]
     observations = len(grid.left) + int(cfg.background_width > 0)
     out["quality"][ix] = dev[keep] / (observations - p)
-    out["bic"][ix] = dev[keep] + p * np.log(observations)
+    if cfg.loss == "measured_wls":
+        out["wls_reduced"][ix] = result[keep, p] / (observations - p)
+    else:
+        out["bic"][ix] = dev[keep] + p * np.log(observations)
     if k == 1:
         out["tau_amp"][ix] = out["tau_int"][ix] = tau[:, 0]
     else:
@@ -674,7 +862,7 @@ def _early_excess(y, total, grid, fixed):
 def _run(data, cfg, grid, xp, progress, cancel):
     shape = data.shape[:-1]
     size = int(np.prod(shape))
-    out = _empty(size, cfg.components, cfg.model_choice)
+    out = _empty(size, cfg.components, cfg.model_choice, cfg.loss, cfg.export_axis)
     budget = 1_048_576 if xp is not np else 131_072
     contiguous = data.reshape(size, -1) if data.flags.c_contiguous or not shape else None
     width = data.shape[-1] if contiguous is None else grid.n + cfg.background_width

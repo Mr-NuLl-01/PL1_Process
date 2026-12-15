@@ -279,7 +279,8 @@ def _pitch(pixel_size_um):
 
 
 def export_array(path, array, *, valid=None, normalize=False, units="", cmap="viridis",
-                 vmin=None, vmax=None, label="", pixel_size_um=None, categories=None):
+                 vmin=None, vmax=None, label="", pixel_size_um=None, categories=None,
+                 frame_index_0based=None, frame_count=None):
     """Export raw/normalized values (TIFF or CSV) or a labeled presentation PNG."""
     path = Path(path)
     ext = path.suffix.lower()
@@ -297,6 +298,11 @@ def export_array(path, array, *, valid=None, normalize=False, units="", cmap="vi
         "normalized": bool(normalize), "source_min": bounds[0], "source_max": bounds[1],
         "source_units": str(units),
     }
+    if frame_index_0based is not None or frame_count is not None:
+        if (type(frame_index_0based) is not int or type(frame_count) is not int
+                or not 0 <= frame_index_0based < frame_count):
+            raise ValueError("导出帧号或总帧数无效。")
+        meta.update(frame_index_0based=frame_index_0based, frame_count=frame_count)
     with _staged(path) as temp:
         if ext == ".csv":
             raw = np.asarray(array)

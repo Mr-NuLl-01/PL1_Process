@@ -18,7 +18,7 @@ EXTRA_SET_PARAMS = frozenset({
 })
 
 # Names describe acquisition axes; these are NOT byte/stride specifications.
-_LAYOUTS = frozenset({"XY", "XYZ", "XZY", "t", "Xt", "XYt", "XZt"})
+_LAYOUTS = frozenset({"XY", "XYF", "XYZ", "XZY", "t", "Xt", "XYt", "XZt"})
 _TIMES = {
     "PixelDwellTime": "像素驻留时间",
     "PixelIntervalTime": "像素间隔",
@@ -32,6 +32,7 @@ _UNITS = {"s": 1., "ms": 1e-3, "µs": 1e-6, "us": 1e-6, "μs": 1e-6, "ns": 1e-9,
 def axis_contract(layout: str, sizes: Mapping[str, int]) -> dict:
     """Validate explicit *logical* axes without guessing any storage order.
 
+    'F' is a storage ordinal, not a calibrated depth or timestamp.
     't' indexes acquisitions, never TCSPC bins. Channels and histogram bins
     are orthogonal to this descriptor. Reserved layouts are metadata only.
     """
@@ -47,7 +48,7 @@ def axis_contract(layout: str, sizes: Mapping[str, int]) -> dict:
         if isinstance(value, bool) or length < 1:
             raise ValueError("轴长度必须为正整数。")
         lengths[name] = length
-    return {"layout": layout, "sizes": lengths, "reader_supported": layout in {"XY", "XYt"}}
+    return {"layout": layout, "sizes": lengths, "reader_supported": layout in {"XY", "XYt", "XYF"}}
 
 
 def _optional_number(root: ET.Element, key: str, warnings: list[str], *, count=False):
@@ -77,23 +78,32 @@ def _optional_number(root: ET.Element, key: str, warnings: list[str], *, count=F
 
 
 def acquisition_info(root: ET.Element, setup: Mapping[str, int | float], *,
-                     shape: tuple[int, int, int, int, int], series: int) -> dict:
-    """Summarize a parsed XY/XYt record and optional B&H SET for UI and JSON.
+                     shape: tuple[int, int, int, int, int], series: int,
+                     frame: int = 0, frame_count: int = 1) -> dict:
+    """Summarize a parsed XY/XYt/XYF record and optional B&H SET for UI and JSON.
 
     Pass the namespace-stripped Core.xml, output of reader.read_set (or {}),
-    validated record dimensions (T,C,Y,X,H) and zero-based series index.
+    validated (T,C,Y,X,H), separate frame count and zero-based indices.
     """
     nt, nc, ny, nx, nh = map(operator.index, shape)
     series = operator.index(series)
-    if min(nt, nc, ny, nx, nh) < 1 or not 0 <= series < nt:
-        raise ValueError("记录维度或时间序号无效。")
+    frame, nf = operator.index(frame), operator.index(frame_count)
+    if min(nt, nc, ny, nx, nh, nf) < 1 or not 0 <= series < nt or not 0 <= frame < nf:
+        raise ValueError("记录维度、帧或时间序号无效。")
     plane = root.findtext("IssImageSettings/FrameScanPlane")
     if plane is not None and plane.strip().upper() != "XY":
         raise ValueError("当前读取器只接收已验证的 XY 平面。")
-    axes = (axis_contract("XYt", {"X": nx, "Y": ny, "t": nt})
-            if nt > 1 else axis_contract("XY", {"X": nx, "Y": ny}))
-    axes.update(plane_declared=plane is not None, record_order="TCYXH",
-                record_shape=[nt, nc, ny, nx, nh], loaded_order="CYXH", series=series)
+    if nf > 1:
+        if nt != 1 or nc != 1 or plane is None:
+            raise ValueError("多帧数据要求已声明 XY、单时刻和单通道。")
+        axes = axis_contract("XYF", {"X": nx, "Y": ny, "F": nf})
+        axes.update(record_order="FYXH", record_shape=[nf, ny, nx, nh])
+    else:
+        axes = (axis_contract("XYt", {"X": nx, "Y": ny, "t": nt})
+                if nt > 1 else axis_contract("XY", {"X": nx, "Y": ny}))
+        axes.update(record_order="TCYXH", record_shape=[nt, nc, ny, nx, nh])
+    axes.update(plane_declared=plane is not None, loaded_order="CYXH", series=series,
+                frame=frame, frame_count=nf)
     rows = []
     warnings: list[str] = []
 
@@ -103,6 +113,8 @@ def acquisition_info(root: ET.Element, setup: Mapping[str, int | float], *,
     note = "" if axes["plane_declared"] else "（未声明平面，按 XY 读取）"
     row("解码布局", f"{axes['layout']} · {nx} × {ny} · 时刻 {series+1}/{nt}{note}",
         "Core.xml · Dimensions")
+    if nf > 1:
+        row("所选帧 / 存储帧数", f"{frame+1} / {nf}（不累加）", "Core.xml · Dimensions/FrameCount")
     integrated = _optional_number(root, "IntegratedFrameCount", warnings, count=True)
     if integrated is not None:
         row("积分帧数", integrated, "Core.xml · IntegratedFrameCount")

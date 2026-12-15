@@ -56,7 +56,10 @@ def _real(value, label, *, low=0, optional=False):
         return None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValueError(f"{label}必须是数字")
-    n = float(value)
+    try:
+        n = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label}超出数值范围") from exc
     if not math.isfinite(n) or n < low:
         raise ValueError(f"{label}必须为不小于 {low} 的有限数")
     return n
@@ -76,12 +79,21 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
     choice = params.get("model_choice", "strict")
     if choice not in ("strict", "bic"):
         raise ValueError("指数阶数策略须为 strict 或 bic")
+    loss = params.get("loss", "poisson")
+    fit.validate_loss(loss, choice)
     occupied_stop = params.get("occupied_stop", False)
     span = dataset.metadata.get("occupied_span")
     if not isinstance(occupied_stop, bool) or (
             occupied_stop and (not span or span[1] >= length or stop != span[1])):
         raise ValueError("全零边建议仅对当前数据的建议终点有效，请确认实际 T₂。")
     rebin = _int(params.get("rebin", 1), 1, length, "时间合并")
+    export_axis = params.get("export_axis", False)
+    if not isinstance(export_axis, bool):
+        raise ValueError("export_axis 必须是布尔值")
+    if export_axis:
+        if mode != "manual" or choice != "strict":
+            raise ValueError("导出轴对照需要全图共用手动区间和固定阶数。")
+        fit.projection.validate_axis(start, stop, rebin, length)
     iters = _int(params.get("max_iter", 80), 2, 800, "最大迭代次数")
     backend = params.get("backend", "auto")
     if backend not in ("cpu", "auto", "cuda"):
@@ -100,7 +112,7 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
         min_counts=_real(params.get("min_counts", 50), "最低光子数"),
         backend=backend, tau_min_ns=tau_min, tau_max_ns=tau_max, max_iter=iters,
         background=fixed, background_start=params.get("background_start"),
-        background_stop=params.get("background_stop"), model_choice=choice,
+        background_stop=params.get("background_stop"), model_choice=choice, loss=loss, export_axis=export_axis,
     )
     fit.validate_background(cfg, length, active, check_overlap=mode == "manual")
     return Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode, occupied_stop)
@@ -211,10 +223,14 @@ _METRICS = {
     "counts": ("窗口光子数", "Gated counts", "counts", "viridis"),
     "tau_amp": ("振幅加权寿命", "Amplitude-weighted lifetime", "ns", "inferno"),
     "tau_int": ("强度加权寿命", "Intensity-weighted lifetime", "ns", "inferno"),
+    "tau_export_int": ("对照寿命 · 零时刻外推", "Export-axis extrapolated lifetime", "ns", "inferno"),
+    "origin_decades": ("外推放大 · 快慢比", "Origin shift in log10 amplitude ratio", "decades", "magma"),
+    "tau_export_se": ("对照寿命 · 局部标准误", "Export-axis local standard error", "ns", "magma"),
     "peak_bin": ("自动峰位", "Detected peak", "native bin", "cividis"),
     "gate_start": ("实际拟合起点", "Actual fit start", "native bin", "cividis"),
     "background": ("常数背景", "Constant background", "counts/bin", "cividis"),
-    "quality": ("约化偏差", "Deviance / dof", "", "cividis"),
+    "quality": ("Poisson 偏差 / 自由度", "Poisson deviance / dof", "", "cividis"),
+    "wls_reduced": ("实测加权残差平方和 / 自由度", "Measured WLS / dof", "", "cividis"),
     "bic": ("BIC", "Bayesian information criterion", "", "cividis"),
     "used_components": ("实际指数阶数", "Selected order (0 = invalid)", "order", "turbo"),
     "requested_status": ("最高阶原始状态", "Requested order status", "code", "turbo"),
@@ -266,7 +282,28 @@ def _fractions(values, n):
     return out
 
 
-def _background_check(raw, native_model, bounds, cfg, result):
+def source_indices(work):
+    """Numerical location within the acquisition, not identifying data."""
+    if work is None:
+        return {}
+    meta = work.dataset.metadata
+    return dict(channel_index_0based=work.channel,
+                series_index_0based=meta.get("series", 0), series_count=meta.get("series_count", 1),
+                frame_index_0based=meta.get("frame", 0), frame_count=meta.get("frame_count", 1))
+
+
+def pooled_reference(global_trace, cfg):
+    """Screen the selected frame/channel once, never overlapping box sums."""
+    if not cfg.background_width:
+        return None
+    y = global_trace[cfg.background_start:cfg.background_stop]
+    midpoint = len(y)//2
+    return dict(drift=bool(fit.reference_drift(y)),
+                early=float(y[:midpoint].mean()), late=float(y[midpoint:].mean()),
+                counts=float(y.sum()), units="counts/native bin, entire channel and frame")
+
+
+def _background_check(raw, native_model, bounds, cfg, result, global_trace):
     """Trace diagnostics in native channels, independent of plot scaling.
 
     Late bins need not be dark. Their arithmetic means are empirical checks,
@@ -301,7 +338,8 @@ def _background_check(raw, native_model, bounds, cfg, result):
                 per_full_group=None if b is None else b * cfg.rebin,
                 zero_groups=int(np.count_nonzero(result.observed == 0)),
                 zero_bins=int(np.count_nonzero(raw[cfg.start:cfg.stop] == 0)),
-                reference=reference, late=late,
+                reference=reference, late=late, pooled_reference=pooled_reference(global_trace, cfg),
+                low_groups=int(np.count_nonzero(result.observed < 5)),
                 blocks=[region(a, z) for a, z in zip(edges[:-1], edges[1:])])
 
 
@@ -334,7 +372,7 @@ class Analysis:
                              rebin=self.preferred_rebin, radius=0, backend="auto",
                              background=None, background_start=None, background_stop=None,
                              tau_min_ns=None, tau_max_ns=None, max_iter=80,
-                             model_choice="strict", occupied_stop=False)
+                             model_choice="strict", loss="poisson", export_axis=False, occupied_stop=False)
 
     def describe(self):
         return _safe(dict(
@@ -399,7 +437,7 @@ class Analysis:
             total=float(raw.sum()), values=values, source=source,
             time=result.time_ns, obs=result.observed, model=result.fitted, residual=result.residual,
             native_model=native_model, native_components=native_parts, components=grouped_parts,
-            background_check=_background_check(raw, native_model, bounds, cfg, result),
+            background_check=_background_check(raw, native_model, bounds, cfg, result, self.global_trace),
             gate_check=gate_check, backend=result.backend, note=result.note,
             settings={**settings.dump(), "start": cfg.start},
             reason=fit.STATUS.get(int(values["status"]), "未识别状态"),

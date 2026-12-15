@@ -6,6 +6,7 @@ All commands require the session nonce and an exact local Host header.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +24,10 @@ from .workspace import Workspace, Outdated
 
 _STATIC = Path(__file__).resolve().parent / "static"
 _PUBLIC = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
+           "/protocol.js": "protocol.js", "/protocol.css": "protocol.css",
            "/plots.js": "plots.js", "/mark.svg": "mark.svg", "/ffs.js": "ffs.js",
-           "/phasor.js": "phasor.js", "/phasor.css": "phasor.css"}
+           "/phasor.js": "phasor.js", "/phasor.css": "phasor.css",
+           "/textdata.js": "textdata.js", "/textdata.css": "textdata.css"}
 _MIME = {".zip": "application/zip", ".csv": "text/csv; charset=utf-8", ".tif": "image/tiff",
          ".png": "image/png", ".js": "text/javascript; charset=utf-8",
          ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -60,6 +63,14 @@ class Bridge(ThreadingHTTPServer):
         self.touch = time.monotonic()
         self.idle = idle
         self.stopping = False
+        self.initial_text = None
+
+    def startup(self):
+        result = self.work.startup()
+        # A CLI drag-open TXT appears once, only in the separate local viewer.
+        if self.initial_text:
+            result["open_txt"], self.initial_text = self.initial_text, None
+        return result
 
     def exit_soon(self):
         if not self.stopping:
@@ -176,6 +187,21 @@ class Handler(BaseHTTPRequestHandler):
                 path = Path(dest) / "result.tif"
                 _stream(self.rfile, path, n)
                 return self._json(work.open(path, label=label, kind=kind))
+        if self.path == "/api/text":
+            from .textdata import analyze_bytes, MAX_BYTES
+            if not 0 < n <= MAX_BYTES:
+                raise ValueError("TXT 不能为空，且不得超过 8 MiB。")
+            spec = None
+            if "X-PL-Spec" in self.headers:
+                spec = json.loads(unquote(self.headers["X-PL-Spec"]))
+                if not isinstance(spec, dict):
+                    raise ValueError("TXT 拟合参数应为对象。")
+            payload = self.rfile.read(n)
+            if len(payload) != n:
+                raise ValueError("TXT 传输不完整。")
+            if spec is not None and spec.get("action") == "compare":
+                return self._json(work.text_histogram(spec, payload))
+            return self._json(analyze_bytes(payload, spec))
         if self.path == "/api/ffs":
             from . import ffs
             if not 0 <= n <= _MAX_FFS:
@@ -199,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             raise ValueError("请求参数应为对象。")
         actions = {
-            "/api/startup": lambda: work.startup(),
+            "/api/startup": self.server.startup,
             "/api/demo": lambda: work.demo(body["index"]),
             "/api/select": lambda: work.select(body),
             "/api/info": lambda: work.description(),
@@ -207,6 +233,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/histogram": lambda: work.histogram(body),
             "/api/phasor": lambda: work.phasor(body),
             "/api/phasor-defaults": lambda: work.phasor_defaults(body),
+            "/api/protocol": lambda: work.protocol(body),
             "/api/point": lambda: work.point(body),
             "/api/run": lambda: work.launch(body),
             "/api/progress": lambda: work.progress(body),
@@ -273,10 +300,20 @@ def _launch(url):
 
 
 def start(initial=None, sidecar=None, *, launch=True, port=0, kind="generic"):
+    opened = None
+    if initial is not None and Path(initial).suffix.lower() == ".txt":
+        from .textdata import read_bytes, parse_text
+        if sidecar is not None or kind != "generic":
+            raise ValueError("TXT 不使用 SET 或 TIFF 参数。")
+        payload = read_bytes(initial)
+        parse_text(payload)
+        opened = dict(name=Path(initial).name, data=base64.b64encode(payload).decode("ascii"))
+        initial = payload = None
     with tempfile.TemporaryDirectory(prefix="PL1-") as folder:
         work = Workspace(Path(folder), initial, sidecar, kind=kind)
         try:
             with Bridge(work, port, idle=1200 if launch else None) as bridge:
+                bridge.initial_text, opened = opened, None
                 print("PL1 Process | 仅在本机处理。请勿共享以下临时地址。", flush=True)
                 print(bridge.url, flush=True)
                 print("在工作台内选择退出，或在此窗口按 Ctrl+C。", flush=True)

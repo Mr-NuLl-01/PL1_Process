@@ -7,7 +7,19 @@ import numpy as np
 
 from . import fit
 
-MODES = ("local_after", "local_peak", "shared", "manual")
+MODES = ("local_after", "local_aligned", "local_peak", "shared", "manual")
+
+
+def automatic_start(peak, rebin, mode):
+    """Anchor after a supported native maximum, never after a fitted one.
+
+    local_after preserves the peak's phase. local_aligned instead drops
+    its containing group on the absolute ADC grid. Works on arrays or ints.
+    The caller still rejects a missing peak or a too-short remaining tail.
+    """
+    if mode == "local_aligned":
+        return (peak // rebin + 1) * rebin
+    return peak + (0 if mode == "local_peak" else rebin)
 
 
 def supported_peak(histograms, active, cancel=None, *, stop=None):
@@ -67,6 +79,8 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
     """Bucket equal starts so CPU/CUDA both solve groups, not pixel loops."""
     if mode == "manual":
         return fit.fit_map(data, cfg, progress, cancel)
+    if cfg.export_axis:
+        raise ValueError("导出轴对照请使用手动区间。")
     if cfg.backend == "cuda":
         available, reason = fit.cuda_status()
         if not available:
@@ -77,7 +91,7 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
         peaks = np.full(n, global_peak, dtype=np.int64)
     else:
         peaks = supported_peak(data, active, cancel, stop=cfg.stop).reshape(-1)
-    starts = peaks + (0 if mode == "local_peak" else cfg.rebin)
+    starts = automatic_start(peaks, cfg.rebin, mode)
     # A failed detection or late peak must not jump to the beginning of
     # acquisition. Only manual mode can select an arbitrary interval.
     usable = (peaks >= 0) & (starts + (cfg.minimum_groups - 1)*cfg.rebin < cfg.stop)
@@ -85,7 +99,7 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
     if cfg.background_width:
         overlap = usable & (cfg.background_start < cfg.stop) & (cfg.background_stop > starts)
         usable &= ~overlap
-    result = fit._empty(n, cfg.components, cfg.model_choice)
+    result = fit._empty(n, cfg.components, cfg.model_choice, cfg.loss)
     result["peak_bin"] = np.where(peaks >= 0, peaks, np.nan)
     result["gate_start"] = np.where(usable, starts, np.nan)
     result["status"].fill(9)

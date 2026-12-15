@@ -312,7 +312,7 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
-function saveCsv(data, mask, gates, channel, series) {
+function saveCsv(data, mask, gates, channel, series, frame) {
   const cfg = data.config;
   // All columns are numbers or fixed labels. Do not export the host filename.
   const fields = ['source','method','measured','period_ns','period_source','device_slot',
@@ -321,6 +321,10 @@ function saveCsv(data, mask, gates, channel, series) {
     cfg.period_source==='provisional' ? 'UNCONFIRMED' : cfg.period_source==='record' ? 'NOT_EXCITATION' : '',
     cfg.repetition_mhz,cfg.harmonic,cfg.frequency_mhz];
   if (!data.equivalent) {
+    if(frame){
+      fields.push('frame_1based','frame_count');
+      params.push(frame.number,frame.count);
+    }
     const ref = cfg.reference;
     fields.push('channel_1based','series_1based','dt_ns','start_bin','stop_exclusive',
       't0_ns','origin_source','min_net','background_per_bin','window_ns','coverage_cycles',
@@ -347,12 +351,12 @@ function saveCsv(data, mask, gates, channel, series) {
     if (rows.length === 4096) { chunks.push(new Blob(rows)); rows = []; }
   }
   chunks.push(rows.join(''));
-  download(new Blob(chunks, {type:'text/csv;charset=utf-8'}), data.equivalent ? 'lifetime_equivalent.csv' : `ch${channel}_t${series}.csv`);
+  download(new Blob(chunks, {type:'text/csv;charset=utf-8'}), data.equivalent ? 'lifetime_equivalent.csv' : `ch${channel}_t${series}${frame?'_frame'+frame.number:''}.csv`);
 }
 
-function saveImage(svg, data, channel, series, png, scope, gates, view, grid, focus, zoom) {
+function saveImage(svg, data, channel, series, png, scope, gates, view, grid, focus, zoom, frame) {
   const density=scope==='density',w=density?694:W,h=H+(density?62:42);
-  const version = (data.equivalent?'lifetime_equivalent':'ch' + channel + '_t' + series) + (density?'_gs':'');
+  const version = (data.equivalent?'lifetime_equivalent':'ch' + channel + '_t' + series + (frame?'_frame'+frame.number:'')) + (density?'_gs':'');
   const copy = svg.cloneNode(true);
   copy.removeAttribute('id');
   copy.setAttribute('width',w);
@@ -372,7 +376,7 @@ function saveImage(svg, data, channel, series, png, scope, gates, view, grid, fo
   const lines=data.equivalent ? [period,
     'Lifetime TIFF (ns)  ·  theoretical single exponential  ·  not measured',
   ] : [
-    `${period}  ·  Ch ${channel} / Series ${series}  ·  Δt ${num(c.dt_ns)} ns`,
+    `${period}  ·  Ch ${channel} / Series ${series}${frame?' / Frame '+frame.number+'/'+frame.count:''}  ·  Δt ${num(c.dt_ns)} ns`,
     `[${c.start}, ${c.stop})  ·  ${num(c.coverage_cycles)} T (${c.coverage_status})  ·  t₀ ${num(c.origin_ns)} ns (${c.origin_source})  ·  b ${num(c.background)}/bin  ·  net ≥ ${num(c.min_counts)}`,
     ref ? `Reference ratio: g ${num(ref.g)}, s ${num(ref.s)}, τ ${num(ref.tau_ns)} ns  ·  continuous approximation`
         : 'No IRF correction' + (support ? '  ·  '+support : ''),
@@ -381,7 +385,8 @@ function saveImage(svg, data, channel, series, png, scope, gates, view, grid, fo
   const display = {view:focus?'central':zoom?'all_data':'overview',cols:grid.cols,rows:grid.rows,
     valid:data.valid,shown:grid.shown,max_per_cell:grid.max,weight:'one_pixel',scale:'log',
     bounds:[view.g(P.x),view.g(P.x+P.w),view.s(P.y+P.h),view.s(P.y)]};
-  meta.textContent=JSON.stringify({...(data.equivalent?{}:{channel,series}),scope,gates,config:c,display});
+  meta.textContent=JSON.stringify({...(data.equivalent?{}:{channel,series}),
+    ...(frame?{frame_1based:frame.number,frame_count:frame.count}:{}),scope,gates,config:c,display});
   copy.prepend(meta);
   const captions=density || data.equivalent ? lines : [lines[0]+'  ·  '+lines[2], lines[1]];
   copy.insertAdjacentHTML('beforeend',`<rect x="0" y="${H}" width="${w}" height="${h-H}" fill="white"/>`+
@@ -526,6 +531,8 @@ export function openPhasor({modal, post, workspace, openRaw}) {
   const by = key => root.querySelector('#ph-' + key);
   const channel = (workspace.meta?.channel_ids?.[workspace.channel] ?? workspace.channel) + 1;
   const series = (workspace.meta?.series ?? 0) + 1;
+  const frame = workspace.meta?.frame_count>1 ?
+      {number:workspace.meta.frame+1,count:workspace.meta.frame_count} : null;
   const peakBin=workspace.raw_peak??workspace.peak;
   const hasPeak=Number.isInteger(peakBin)&&peakBin>=0&&workspace.total>0;
   const peak = hasPeak ? (peakBin+.5)*workspace.dt : 0;
@@ -865,14 +872,14 @@ export function openPhasor({modal, post, workspace, openRaw}) {
     by(format).onclick = async () => {
       try {
         if (!data || pending || modified || drag) return;
-        if (format==='csv') saveCsv(data,mask,gates,channel,series);
-        else await saveImage(svg,data,channel,series,format==='png',by('scope').value,gates,view,grid,focus,zoom);
+        if (format==='csv') saveCsv(data,mask,gates,channel,series,frame);
+        else await saveImage(svg,data,channel,series,format==='png',by('scope').value,gates,view,grid,focus,zoom,frame);
       } catch (ex) { alert(ex.message); }
     };
   }
 
   function phaseStatus(c) {
-    by('count').textContent = (equivalent?'寿命等效':`Ch ${channel}`)+`　${countFmt(data.valid)} / ${countFmt(data.n)} px`;
+    by('count').textContent = (equivalent?'寿命等效':`Ch ${channel}`+(frame?' · 帧 '+frame.number:''))+`　${countFmt(data.valid)} / ${countFmt(data.n)} px`;
     if (equivalent) {
       by('info').textContent = `T ${num(c.period_ns)} ns · f ${num(c.repetition_mhz)} MHz · h × f = ${num(c.frequency_mhz)} MHz · 非实测相量`;
     } else {

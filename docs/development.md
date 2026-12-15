@@ -1,4 +1,4 @@
-# PL1 Process 2.2 · 开发与复现
+# PL1 Process 2.3 · 开发与复现
 
 ## 开发环境
 
@@ -24,6 +24,9 @@ py -3.12 -m venv .venv
 | `fit.py` | 无状态的 `fit_trace` / `fit_map`。每条记录最后一维是时间。NumPy/CuPy 使用同一双精度求解流程；参数与统计量见[拟合原理](fitting.md)。 |
 | `analysis.py` | `Analysis` 对应一个数据集、一个通道。`Settings` 冻结参数，`MapRun` 绑定结果与设置。实施窗口、邻域总和、选区和逐分量占比；不更改原始强度。 |
 | `exports.py` | 原值或归一化的 TIFF/CSV、基础 PNG、色表、全窗时间矩和 G/S。 |
+| `protocol.py` | TRPL 设置 JSON、整组窗口与不改工作台的 CPU 敏感性试算；[接口与定义](protocol.md)。 |
+| `projection.py` | ADC 零点外推与完整协方差方向导数。只产生独立对照层。 |
+| `textdata.py` | 识别 TXT 表头，保留原列；Measured 进入单点拟合，Histogram 只做只读分布对照。 |
 | `tiff.py` | `read_plane(path, kind)` / `open_source`：只接受左上方向单页单通道标量图；无拟合时间轴。 |
 | `distribution.py` | `distribution(values, spec)`：独立的值域、频数、概率及密度；报告未计入像素。 |
 | `figures.py` | SVG 与 PNG 同一几何坐标、裁切、标尺、图层分组及可编辑文字。 |
@@ -88,7 +91,7 @@ python -m pl1 convert out/ch2/tau_int.tif --tiff-kind lifetime --scale-um 5 --co
 python -m pl1 convert out/ch2/intensity.tif --histogram --hist-height probability --normalize -o out/intensity_hist.csv
 ```
 
-`run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 和 GUI 默认从每个像素的峰后一个合并宽度起算。手动门会保留原始道边界；自动门在 Res 改变后重新计算。命令行使用 `--gate local-after`、`--gate local-peak` 或 `--gate shared`；与 `--start N` 手动起点互斥。`--background-window A B` 与 `--background VALUE` 同样互斥，省略二者则逐条联合估计背景。例如：
+`run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 和 GUI 默认从每个像素的峰后一个合并宽度起算。手动门会保留原始道边界；自动门在 Res 改变后重新计算。命令行使用 `--gate local-after`、`--gate local-aligned`、`--gate local-peak` 或 `--gate shared`；与 `--start N` 手动起点互斥。`--background-window A B` 与 `--background VALUE` 同样互斥，省略二者则逐条联合估计背景。例如：
 
 ```console
 python -m pl1 run examples/Helix_mono.iss-tdflim -o check_auto --res 256 --gate local-after --point 48 36
@@ -168,9 +171,15 @@ python scripts/build_windows.py --embedded-dir runtime-inputs --output dist-offl
 只提交源代码、测试、文档和工作流。`.gitignore` 是额外保护，不替代发布前的逐文件复核。不要把测量文件、原厂图片、日志、测试截图、样本文件名和真实数据衍生结果提交仓库或自动上传到 CI。发布测试数据只运行 `make_examples`，不要将其他目录递归加入交付包。用户自己的导出文件同样属于实验数据。
 
 
-## 2.2 回归入口
+## 2.3 的入口与回归
 
-`python scripts/gui_smoke.py` 启动独立本机程序和 Chromium，依次检查原工作流、`gui_model_v22.py` 的选阶和导入、`gui_trace_v22.py` 的曲线编辑。传 `--executable path/to/PL1_Process.exe` 改测冻结程序，`--screenshots out/gui` 保存合成截图。默认三套都跑；只为排查旧场景时用 `--core-only`。另可 `python scripts/gui_trace_v22.py --scale 1.25` 复查高 DPI 坐标。每个场景使用隔离的周期设置目录，不写入真实设备默认值。
+- 同一文件内的采集帧使用 `--frame N`（1 起），Python 使用 `load_dataset(path, frame=N-1)`。与 `series` 和 `channel` 分开。只支持已知的 v1 XY 单时刻单通道多帧布局，按 F,Y,X,H 解码；参见 [frames.md](frames.md)。
+- 原始数据的 `run --recipe` 接受版本化 JSON。也可 `--gate local-aligned`，或指定 `--start`、`--stop`、`--loss measured_wls`、`--export-axis`。参见 [protocol.md](protocol.md)。`/api/protocol` 仅接受当前会话的设置、检查或试算请求，不运行整图。
+- 文本入口见 [TXT.md](TXT.md)。`/api/text` 要求明确时间标度，比较地图时绑定当前版本。原始 Fitted、Residual、IRF 不作为标定或目标。普通两列时序与设备直方图不得混用。
+- 测试覆盖近零截距与自由背景边界、微分与重放、数值失败、非整组末端、分组相位、错位导出列、空窗、多帧流式校验和切帧失效。开发依赖不进入应用运行时。
+
+
+`python scripts/gui_smoke.py` 启动独立本机程序和 Chromium，依次检查原工作流、`gui_model_v22.py` 的选阶和导入、`gui_trace_v22.py` 的曲线编辑。传 `--executable path/to/PL1_Process.exe` 改测冻结程序，`--screenshots out/gui` 保存合成截图。另有 `gui_protocol_v23.py`、`gui_text_v23.py`、`gui_frames_v23.py` 的选窗、TXT 和多帧验证。默认六套都跑；只为排查旧场景时用 `--core-only`。另可 `python scripts/gui_trace_v22.py --scale 1.25` 复查高 DPI 坐标。每个场景使用隔离的周期设置目录，不写入真实设备默认值。
 
 `tests/test_model_choice.py` 构造单、双、三分量和边界突变样本，检查同窗比较、失败分离、逐像素回放、区域求和与 CLI 报告。`tests/test_phasor_v22.py` 检查周期来源、标准样复数比值、缺口和不匹配保护。没有 GPU 时 CUDA 专项会跳过，不能把 CPU 通过写成 CUDA 实机验收。
 

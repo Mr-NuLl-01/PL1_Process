@@ -636,7 +636,7 @@ if __name__ == "__main__":
     parser.add_argument("--browser", help="Path to an installed Chrome/Edge/Chromium")
     parser.add_argument("--executable", type=Path, help="Test this PL1 binary instead of Python sources")
     parser.add_argument("--screenshots", type=Path, help="Optional directory for synthetic screenshots")
-    parser.add_argument("--core-only", action="store_true", help="Skip the two focused interaction checks")
+    parser.add_argument("--core-only", action="store_true", help="Skip the focused interaction checks")
     opts = parser.parse_args()
     run(opts)
     if not opts.core_only:
@@ -644,8 +644,13 @@ if __name__ == "__main__":
         # fresh process and an isolated preferences directory, no user data.
         from gui_model_v22 import exercise as model_checks
         from gui_trace_v22 import exercise as trace_checks
-        for name, check in (("model", model_checks), ("trace", trace_checks)):
+        from gui_protocol_v23 import exercise as protocol_checks
+        from gui_text_v23 import exercise as text_checks
+        from gui_frames_v23 import exercise as frame_checks
+        for name, check in (("model", model_checks), ("trace", trace_checks),
+                            ("protocol", protocol_checks), ("text", text_checks),
+                            ("frames", frame_checks)):
             extra = argparse.Namespace(**vars(opts))
             if opts.screenshots:
                 extra.screenshots = opts.screenshots/name
-            run(extra, check, "v2.2 " + name + " interaction checks")
+            run(extra, check, "v2.3 " + name + " interaction checks")

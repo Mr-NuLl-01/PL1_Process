@@ -14,6 +14,7 @@ def _source(parser):
     parser.add_argument("path", type=Path, help="ISS TDFlim 文件，或有同名数据的 .set")
     parser.add_argument("--set", type=Path, dest="sidecar", help="明确指定配套 .set 文件")
     parser.add_argument("--series", type=int, default=1, help="时刻序号，1 开始")
+    parser.add_argument("--frame", type=int, default=1, help="采集帧号，1 开始；仅选一帧，不累加")
     parser.add_argument("--channel", type=int, default=1, help="通道顺序，1 开始")
 
 
@@ -57,33 +58,58 @@ def arguments():
     _source(run)
     run.add_argument("-o", "--output", type=Path, required=True, help="输出到空目录或新目录")
     run.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
-    run.add_argument("--components", type=int, choices=(1, 2, 3), default=1)
-    run.add_argument("--model-choice", choices=("strict", "bic"), default="strict",
+    run.add_argument("--recipe", type=Path, help="读取 PL1.TRPL/1 参数文件；不能混入其他拟合参数")
+    run.add_argument("--components", type=int, choices=(1, 2, 3))
+    run.add_argument("--loss", choices=("poisson", "measured_wls"),
+                     help="Poisson 计数似然；或固定阶数的实测加权对照 Σ(y−m)²/max(y,1)")
+    run.add_argument("--export-axis", action="store_true", default=None,
+                     help="另输出零时刻外推强度寿命，需要 --start 和整组边界；不改物理刻度")
+    run.add_argument("--model-choice", choices=("strict", "bic"),
                      help="strict 固定阶数；bic 在同一组观测上比较 1 至指定阶数，不补造缺失分量")
     gate = run.add_mutually_exclusive_group()
     gate.add_argument("--start", type=int, help="手动共享起始道，从 0 开始，覆盖逐点寻峰")
-    gate.add_argument("--gate", choices=("local-after", "local-peak", "shared"),
-                      help="逐点峰后一组（默认）、逐点峰道或全通道共用全图峰后一组")
+    gate.add_argument("--gate", choices=("local-after", "local-aligned", "local-peak", "shared"),
+                      help="逐点峰后一个宽度（默认）、峰后首个完整组、逐点峰道或共用全图峰后一个宽度")
     run.add_argument("--stop", type=int, help="原生结束道，不含该道")
     run.add_argument("--use-occupied-stop", action="store_true",
                      help="仅在人工核对后，试用多通道全零尾边界作 T₂（不改变原始数据）")
     resolution = run.add_mutually_exclusive_group()
     resolution.add_argument("--rebin", type=int, help="时间合并宽度，默认近 256 道")
     resolution.add_argument("--res", type=int, help="时间分辨率，须为原生总道数的因数")
-    run.add_argument("--min-counts", type=float, default=50, help="窗口最低光子数")
-    run.add_argument("--radius", type=int, default=0, help="求和半径 0–4 像素，0 为独立像素")
+    run.add_argument("--min-counts", type=float, help="窗口最低光子数")
+    run.add_argument("--radius", type=int, help="求和半径 0–4 像素，0 为独立像素")
     bg = run.add_mutually_exclusive_group()
     bg.add_argument("--background", type=float, help="已知背景，counts/像素/原生道；默认用实测数据联合拟合")
     bg.add_argument("--background-window", type=int, nargs=2, metavar=("START", "STOP"),
                     help="额外无信号参考暗窗，原生 [START, STOP)，至少 8 道，与拟合窗口不重叠")
     run.add_argument("--tau-min-ns", type=float, help="最短寿命 ns")
     run.add_argument("--tau-max-ns", type=float, help="最长寿命 ns")
-    run.add_argument("--max-iter", type=int, default=80)
+    run.add_argument("--max-iter", type=int)
     run.add_argument("--experimental", action="store_true", help="加算到达时间与窗口相量")
     run.add_argument("--point", nargs=2, type=int, metavar=("X", "Y"),
                      help="附选中点 TRPL 与残差，坐标从 0 开始")
     run.add_argument("--reference", type=Path, help="可选：按原生方向对照同尺寸数值 TIFF")
     run.add_argument("--reference-key", default="tau_int", help="对照字段，例如 intensity、tau_amp 或 tau_int")
+    txt = modes.add_parser("text", help="查看 TXT 统计分布或单点曲线；可独立拟合 Measured")
+    txt.add_argument("path", type=Path)
+    txt.add_argument("-o", "--output", type=Path, help="新建 .csv 数据表或 .json 完整记录")
+    txt.add_argument("--fit", action="store_true", help="只拟合 Measured 列，不采用设备模型作为输入")
+    txt.add_argument("--unit", choices=("ps", "ns", "us"), help="原 X 单位；表头未声明时重拟合必填")
+    txt.add_argument("--clock", choices=("spacing", "tac"), help="点距 (跨度/(N-1)) 或整段 TAC (跨度/N)")
+    txt.add_argument("--exclude-edges", action="store_true", default=None,
+                     help="核对后排除设备五列表 Measured 首尾的 0.1 占位，不改原列")
+    txt.add_argument("--components", type=int, choices=(1, 2, 3))
+    txt.add_argument("--model-choice", choices=("strict", "bic"))
+    txt.add_argument("--loss", choices=("poisson", "measured_wls"))
+    txt_gate = txt.add_mutually_exclusive_group()
+    txt_gate.add_argument("--start", type=int, help="手动起始道，首行数据为 0")
+    txt_gate.add_argument("--gate", choices=("local-after", "local-peak"))
+    txt.add_argument("--stop", type=int, help="终点不含该道")
+    txt_bg = txt.add_mutually_exclusive_group()
+    txt_bg.add_argument("--background", type=float, help="固定背景 / Measured 一行，不填则联合估计")
+    txt_bg.add_argument("--background-window", type=int, nargs=2, metavar=("START", "STOP"))
+    txt.add_argument("--min-counts", type=float)
+    txt.add_argument("--max-iter", type=int)
     modes.add_parser("doctor", help="检查后端可用性和内置界面资源")
     return p
 
@@ -93,7 +119,39 @@ def _print(payload):
 
 
 def _run(args):
+    if args.command == "text" or (args.command == "inspect" and args.path.suffix.lower() == ".txt"):
+        from .textdata import read_bytes, analyze_bytes, write_table
+        spec = None
+        output = None
+        if args.command == "inspect":
+            if (args.sidecar or args.series != 1 or args.channel != 1 or
+                    getattr(args, "frame", 1) != 1 or args.tiff_kind != "generic"):
+                raise ValueError("TXT 不使用帧、通道、时刻、SET 或 TIFF 参数。")
+        else:
+            output = args.output
+            fields = {k: v for k, v in vars(args).items() if v is not None and
+                      k not in ("command", "path", "fit", "output")}
+            if fields and not args.fit:
+                raise ValueError("请用 --fit 明确请求重拟合后再指定参数。")
+            if args.fit:
+                spec = fields
+                if "gate" in spec:
+                    spec["gate_mode"] = spec.pop("gate").replace("-", "_")
+                if "background_window" in spec:
+                    spec["background_start"], spec["background_stop"] = spec.pop("background_window")
+        data = analyze_bytes(read_bytes(args.path), spec)
+        if output is not None:
+            write_table(output, data)
+        for k in ("columns", "derived"):
+            del data[k]
+        if "refit" in data:
+            del data["refit"]["table"]
+        _print(data)
+        return 0 if "refit" not in data or data["refit"]["values"]["valid"] else 3
+
     if args.command == "gui":
+        if args.path and args.path.suffix.lower() == ".txt" and getattr(args, "frame", 1) != 1:
+            raise ValueError("TXT 不使用帧选择。")
         if args.sidecar is not None and args.path is None:
             raise ValueError("请同时提供主数据文件路径")
         if not 0 <= args.port <= 65535:
@@ -112,7 +170,8 @@ def _run(args):
         ok, msg = cuda_status()
         base = Path(__file__).parent / "static"
         ready = all((base / n).is_file() for n in ("index.html", "style.css", "app.js", "plots.js", "mark.svg",
-                                                    "phasor.js", "phasor.css", "ffs.js"))
+                                                    "phasor.js", "phasor.css", "ffs.js",
+                                                    "textdata.js", "textdata.css", "protocol.js", "protocol.css"))
         _print({"version": __version__, "python": sys.version.split()[0],
                 "numpy": numpy.__version__, "pillow": PIL.__version__,
                 "ui_ready": ready, "cuda": ok, "cuda_check": msg})
@@ -165,7 +224,10 @@ def _run(args):
         return 0
 
     from .analysis import Analysis, make_settings
-    work = open_source(args.path, args.sidecar, series=args.series-1, kind=getattr(args, "tiff_kind", "generic"))
+    if args.frame < 1:
+        raise ValueError("--frame 从 1 开始。")
+    work = open_source(args.path, args.sidecar, series=args.series-1, frame=args.frame-1,
+                       kind=getattr(args, "tiff_kind", "generic"))
     if work.has_trace and args.channel != 1:
         work = Analysis(work.dataset, args.channel-1)
     elif not work.has_trace and args.channel != 1:
@@ -197,10 +259,21 @@ def _run(args):
         params["rebin"] = work.n // args.res
     if args.start is None:
         params["gate_mode"] = (args.gate or "local-after").replace("-", "_")
-        offset = 0 if params["gate_mode"] == "local_peak" else params["rebin"]
-        params["start"] = (min(work.peak+offset, work.active[1]-1)
+        from .gating import automatic_start
+        nominal = automatic_start(work.peak, params["rebin"], params["gate_mode"])
+        params["start"] = (min(nominal, work.active[1]-1)
                            if work.peak >= 0 else work.active[1]-1)
-    settings = make_settings(dataset, params)
+    if args.recipe is not None:
+        from .protocol import load_recipe
+        keys = ("components", "loss", "export_axis", "model_choice", "start", "gate", "stop",
+                "rebin", "res", "min_counts", "radius", "background", "background_window",
+                "tau_min_ns", "tau_max_ns", "max_iter")
+        if args.use_occupied_stop or any(getattr(args, key) is not None for key in keys):
+            raise ValueError("--recipe 已指定拟合设置，不要再传入时间窗、阶数、背景等拟合参数。")
+        with args.recipe.open("rb") as recipe_file:
+            settings = load_recipe(work, recipe_file.read(16385), backend=args.backend)
+    else:
+        settings = make_settings(dataset, params)
     trace = None
 
     def progress(i, n):
@@ -223,8 +296,10 @@ def _run(args):
     valid = int(result.result.maps["valid"].sum())
     _print({"output": str(args.output), "backend": result.result.backend,
             "note": result.result.note, "valid_pixels": valid,
+            "loss": settings.fit.loss, "export_axis": settings.fit.export_axis,
             "background_mode": settings.fit.background_mode, "gate_mode": settings.gate_mode,
             "total_pixels": work.height * work.width, "time_s": result.seconds,
+            "frame_1based": args.frame, "frame_count": dataset.metadata["frame_count"],
             "reference": comparison})
     return 0 if valid else 3
 
@@ -236,7 +311,7 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or (not argv[0].startswith("-") and Path(argv[0]).suffix.lower()
-                    in (".set", ".iss-tdflim", ".tdflim", ".tif", ".tiff")):
+                    in (".set", ".iss-tdflim", ".tdflim", ".tif", ".tiff", ".txt")):
         argv.insert(0, "gui")
     args = arguments().parse_args(argv)
     try:

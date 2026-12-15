@@ -159,12 +159,12 @@ class TiffAnalysis:
         return value
 
 
-def open_source(path, sidecar=None, *, series=0, kind="generic"):
+def open_source(path, sidecar=None, *, series=0, frame=0, kind="generic"):
     """Source dispatch is explicit and shared by GUI/CLI."""
     if Path(path).suffix.lower() in _SUFFIXES:
-        if sidecar is not None or series:
-            raise ValueError("静态数值 TIFF 不含配套 SET 或时间序列。")
+        if sidecar is not None or series or frame:
+            raise ValueError("静态数值 TIFF 不含配套 SET、时间序列或可选帧。")
         return TiffAnalysis(read_plane(path, kind))
     from .analysis import Analysis
     from .reader import load_dataset
-    return Analysis(load_dataset(path, sidecar, series=series))
+    return Analysis(load_dataset(path, sidecar, series=series, frame=frame))

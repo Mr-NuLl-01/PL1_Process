@@ -16,14 +16,14 @@
 | --- | --- |
 | `dataProps/Core.xml` → `DataType` | 必须是 `TDFlimData`。 |
 | `FileVersion/iVersionNumber` | 缺少整个 `FileVersion` 节点按版本 1 解释；明确的 1、2 可读。 |
-| `Dimensions` | `TimeSeriesCount` = T、`ChannelCount` = C、`FrameHeight` = Y、`FrameWidth` = X。 |
+| `Dimensions` | `TimeSeriesCount` = T、`ChannelCount` = C、`FrameCount` = F（未提供时为 1）、`FrameHeight` = Y、`FrameWidth` = X。 |
 | `PhotonCountingSettings` | `AdcResolution` = H（时间道总数），`TacTimeRange` = R（ns）。`MacroTimeClockFrequency` 只作元数据，不代替 ADC 时间标尺，不直接当成激光重复频率。 |
 | `ChannelIds/ChannelId` | 依次对应存储顺序，缺省为 0 至 C−1。界面按编号加 1 显示；CLI 的 `--channel` 则是**存储次序**，从 1 开始。 |
-| `data/PrimaryDecayData.bin` | 小端，时间道变化最快，其次 X、Y、C、T。无转置、无上下翻转、无跨通道求和。 |
+| `data/PrimaryDecayData.bin` | 小端，时间道变化最快，其次 X、Y；普通记录外层依次为 C、T，多帧子集外层仅 F（C = T = 1）。无转置、无上下翻转、无跨通道求和。 |
 
-**v1**：每个像素含 H 个无符号 16 位数。数据块应恰好是 `2 × T × C × Y × X × H` 字节。此版本没有可直接提取的寿命尾字。
+**v1**：每个像素含 H 个无符号 16 位数。数据块应恰好是 `2 × T × C × F × Y × X × H` 字节。此版本没有可直接提取的寿命尾字。F > 1 只接受明确声明 XY、T = C = 1 的子集；字节偏移为 `2 × (((f × Y + y) × X + x) × H + h)`，下标从 0 开始。
 
-**v2**：每个像素含 H 个无符号 32 位数，之后是一个保留零字与一个 32 位浮点预览寿命字。块长为 `4 × T × C × Y × X × (H+2)`；后两字不参加积分或拟合。若保留字非零，当前实现拒绝推测其含义。预览值只是文件附带的显示层，不是本软件再拟合的结果，也不能代替拟合设置。v2 目前按公开格式构造测试样本，尚需更多独立仪器采集验收。
+**v2**：仅 F = 1。每个像素含 H 个无符号 32 位数，之后是一个保留零字与一个 32 位浮点预览寿命字。块长为 `4 × T × C × Y × X × (H+2)`；后两字不参加积分或拟合。若保留字非零，当前实现拒绝推测其含义。预览值只是文件附带的显示层，不是本软件再拟合的结果，也不能代替拟合设置。v2 目前按公开格式构造测试样本，尚需更多独立仪器采集验收。
 
 原始时间轴取左边缘 `t[i] = i × R/H` ns，`0 ≤ i < H`；最后一个点是 `R − R/H`，不是 R。横纵坐标是列 X、行 Y，数组索引 `counts[channel, y, x, i]`，不混淆显示顺序。每像素强度为全部 H 道光子数的 64 位无符号求和，不受拟合窗口、时间合并、空间邻域或显示归一化影响。
 
@@ -34,8 +34,8 @@
 - 支持 42 字节 B&H 风格二进制头和纯文本的 `#SP [参数,类型,值]`。解析二进制头时，验证有效标记、21 个小端 16 位字求和的低 16 位为 `0x55AA`、设置区间和起止标记。头部结构可对照 [sdtfile 的 FILE_HEADER 定义](https://github.com/cgohlke/sdtfile/blob/master/sdtfile/sdtfile.py)。
 - 只读取 ADC、TAC、扫描及图像尺寸等白名单数值。不会执行设置、打开 SET 指向的设备文件，或把操作者、路径、自由文本注释放入解析元数据。标题、打印参数、自由文本中的位数不是计数区的字长。
 - 同名 SET 缺失或不可解析时会告警；显式指定无法解析的 SET 则报错。若 `SP_ADC_RE`、`SP_IMG_X/Y` 或 `SP_TAC_R` 与主文件不符，告警而不改变解码。TAC 对照兼顾直接值和除以正 `SP_TAC_G` 的值，允许 0.01% 的文本舍入误差。该检查不是校准，也不据此对时间轴二次缩放。
-- 当前限单 XY 平面；不把未解析的 Z、额外维度或多帧静默当成通道。多时刻文件一次读一个时刻，默认首个。CLI `--series N` 从 1 开始，Python `series=N-1` 从 0 开始。整个计数流都读取以检查 ZIP CRC，但只保留所选时刻。
-- 支持 ZIP Store / Deflate、UTF-8 XML；检查唯一成员、字段、维度、记录长度和通道编号。XML 不接受 DTD 或实体声明。单个 XML ≤ 2 MiB、SET ≤ 8 MiB、单时刻原始数组 ≤ 2 GiB、完整计数区 ≤ 32 GiB；C ≤ 256，2 ≤ H ≤ 1,048,576。这是读取限制，不是大幅图一定能在任意机器完成拟合的承诺。
+- 一次只分析一个 XY 平面。XYt 时刻用 `--series N`，XYF 存储帧用 `--frame N`，CLI 从 1 开始，默认首个；Python 分别用 `series=N-1`、`frame=N-1`。整个计数流都读取以检查 ZIP CRC，但只保留所选时刻或帧，不累加。见[多帧选择与导出](frames.md)。
+- 支持 ZIP Store / Deflate、UTF-8 XML；检查唯一成员、字段、维度、记录长度和通道编号。XML 不接受 DTD 或实体声明。单个 XML ≤ 2 MiB、SET ≤ 8 MiB、单平面像素总数 ≤ 4096²、单平面原始数组 ≤ 2 GiB、完整计数区 ≤ 32 GiB；C ≤ 256，2 ≤ H ≤ 1,048,576。这是读取限制，不是大幅图一定能在任意机器完成拟合的承诺。
 
 **时间窗提示**：某些采集设置会让时间轴边缘的若干道完全不接收光子。把这些道当成真实的零计数参与背景估计会改变拟合。参考 [B&H 关于 TAC Limit High / Low 的说明](https://www.becker-hickl.com/wp-content/uploads/2018/12/sted-bh-abberior-02.pdf)，对可能反向计数的配置，程序提出候选区间 `[round(H×(1−SP_TAC_LH/100)), round(H×(1−SP_TAC_LL/100)))`。**这是经验判据，不是所有仪器的通式**。只有当 ADC 分辨率相同、设置核对无冲突、所有通道区间之外全零且两端内侧均有光子、区间至少 16 道且非全窗时，才记录 `active_bins=[起始道, 不含的结束道]`；否则为 `None`。原始曲线和强度不截断。拟合范围仍可手动设置。
 
@@ -84,9 +84,9 @@ with np.load(raw.with_suffix(".truth.npz"), allow_pickle=False) as truth:
 `python -m unittest discover -s tests -p test_reader.py -v` 只执行读取相关测试。测试独立构造小型非方形计数块，覆盖 v1/v2、通道顺序、跨块多时刻、CRC、截断、损坏 SET、时间轴和两个样例的真值回读。
 
 
-### 2.0 导入与扩展边界
+## 导入与扩展边界
 
-数值 TIFF 是单独的静态输入，不含逐像素计数随延迟的原始序列，不能还原寿命拟合。原始 TDFlim 继续按已验证的 XY 平面和逐时刻 XYt 读取。SET 白名单增加可核对的尺寸、回扫和边界设置、像素/宏时钟设置；单位不显式的 Core.xml 定时字段只展示标签和原值。其他逻辑轴、TTTR/SPC 兼容入口与未确认的记录布局见[采集与扩展](acquisition.md)，不根据轴名字猜测二进制顺序或隐式裁切。
+数值 TIFF 是单独的静态输入，不含逐像素计数随延迟的原始序列，不能还原寿命拟合。原始 TDFlim 按已验证的 XY 平面、逐时刻 XYt 或逐帧 XYF 读取。SET 白名单增加可核对的尺寸、回扫和边界设置、像素/宏时钟设置；单位不显式的 Core.xml 定时字段只展示标签和原值。其他逻辑轴、TTTR/SPC 兼容入口与未确认的记录布局见[采集与扩展](acquisition.md)，不根据轴名字猜测二进制顺序或隐式裁切。
 
 ## 2.2：未知边界或全零尾部
 

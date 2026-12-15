@@ -189,9 +189,20 @@ class Workspace:
             self._time_data()
             meta = self.work.dataset.metadata
             series = _int(data.get("series", meta["series"]), 0, meta["series_count"]-1, "时刻")
-            dataset = (self.work.dataset if series == meta["series"]
-                       else load_dataset(self.path, self.sidecar, series=series))
-            self._replace(Analysis(dataset, data.get("channel", 0)))
+            frame = _int(data.get("frame", meta["frame"]), 0, meta["frame_count"]-1, "帧索引")
+            channel = _int(data.get("channel", self.work.channel), 0, self.work.dataset.counts.shape[0]-1,
+                           "通道索引")
+            dataset = self.work.dataset
+            if series != meta["series"] or frame != meta["frame"]:
+                selected = load_dataset(self.path, self.sidecar, series=series, frame=frame)
+                # Files supplied by path may have been modified since open.
+                identity = ("file_version", "series_count", "frame_count", "channel_ids",
+                            "tac_ns", "pixel_size_um", "bounds_um", "set_parameters")
+                if (selected.counts.shape != dataset.counts.shape
+                        or any(selected.metadata[k] != meta[k] for k in identity)):
+                    raise Outdated("主文件或 SET 的采集参数发生变化，请重新打开。")
+                dataset = selected
+            self._replace(Analysis(dataset, channel))
             return self.description()
 
     def demo(self, which):
@@ -249,6 +260,37 @@ class Workspace:
             palettes={k: dict(label=v, rgb=exports.color_lut(k).tolist()) for k, v in exports.PALETTES.items()},
         )
 
+    def text_histogram(self, data, payload):
+        """No state change: compare the full, unnormalized numeric layer."""
+        from .textdata import map_distribution
+        with self._lock:
+            self._check(data, revision=True)
+            self._idle()
+            key = data["key"]
+            if key not in ("tau_int", "tau_amp", "tau_export_int", "tau_1", "tau_2", "tau_3",
+                           "tiff_lifetime", "intensity", "tiff_intensity"):
+                raise ValueError("请选已计算的寿命图层或光强图层。")
+            metric, values = self.work.metric(key), self._array(key)
+            meta = self.work.dataset.metadata
+            if meta.get("normalized_from_source"):
+                raise ValueError("请用未归一化的数值 TIFF 对照 TXT。")
+            if key == "tiff_lifetime" and self.work.phasor_block:
+                raise ValueError(self.work.phasor_block)
+            if key == "tiff_intensity" and meta.get("source_unit"):
+                # A PL1 intensity TIFF can explicitly contain counts. The
+                # generic intensity display label (a.u.) is not a conversion.
+                unit = meta["source_unit"].strip().lower()
+                if unit not in ("counts", "a.u."):
+                    raise ValueError("TIFF 声明的单位与光强不匹配，请核对数据类型。")
+                metric = {**metric, "units": unit}
+            info = dict(synthetic=bool(meta.get("synthetic")), shape_yx=list(values.shape),
+                        channel_index_0based=getattr(self.work, "channel", 0),
+                        frame_index_0based=meta.get("frame", 0),
+                        series_index_0based=meta.get("series", 0))
+            if self.run and key in self.run.result.maps:
+                info["fit_settings"] = self.run.settings.dump()
+        return map_distribution(payload, values, metric=metric, unit=data["unit"], origin=info)
+
     def image(self, data):
         with self._lock:
             self._check(data, revision=True)
@@ -293,6 +335,32 @@ class Workspace:
                 raise ValueError("尚无整图拟合结果。")
             return work.map_point(data["point"], run)
         return work.point(data["point"], make_settings(work.dataset, data["settings"]))
+
+    def protocol(self, data):
+        """Preview, validate and transfer parameters without replacing live data."""
+        from . import protocol
+        with self._lock:
+            self._check(data, revision=True)
+            self._idle()
+            self._time_data()
+            work = self.work
+        action = data.get("action")
+        if action == "import":
+            backend = data.get("backend", "auto")
+            params = protocol.load_recipe(work, data["recipe"], backend=backend)
+            if params.fit.rebin not in {item["rebin"] for item in work.resolutions}:
+                raise ValueError("该配方的时间合并宽度不在工作台选项中，可用 run --recipe 重放。")
+            return {"settings": params.dump()}
+        if action == "align":
+            width = _int(data["rebin"], 1, work.n, "合并宽度")
+            stop = _int(data["stop"], work.active[0]+1, work.active[1], "T₂")
+            return protocol.aligned_gate(work.global_trace, work.active, width, stop)
+        settings = make_settings(work.dataset, data["settings"])
+        if action == "export":
+            return protocol.recipe(work, settings)
+        if action == "sensitivity":
+            return protocol.sensitivity(work, data["point"], settings)
+        raise ValueError("未知的拟合协议请求。")
 
     def phasor_defaults(self, data):
         """The only write path for period presets. No paths, labels or measurements."""
@@ -449,7 +517,9 @@ class Workspace:
             if run and (fmt == "bundle" or base_key in run.result.maps):
                 if fmt not in trace_formats and make_settings(work.dataset, data["settings"]) != run.settings:
                     raise Outdated("拟合设置已变化，请重新计算全图后再导出图层。已完成像素的曲线仍可单独导出。")
-        prefix = (f"PL1_series{work.dataset.metadata['series']+1}_ch{work.channel+1}_"
+        meta = work.dataset.metadata
+        frame_tag = f"frame{meta['frame']+1}_" if meta.get("frame_count", 1) > 1 else ""
+        prefix = (f"PL1_series{meta['series']+1}_{frame_tag}ch{work.channel+1}_"
                   if work.has_trace else "PL1_TIFF_")
         if fmt in ("tif", "csv"):
             tag = "_norm" if view.get("normalized") else ""
@@ -501,9 +571,9 @@ class Workspace:
             stem = f"{prefix}{trace['source']}_x{x}_y{y}"
             if fmt == "trace":
                 path = folder / f"{stem}_trace.csv"
-                write_trace(path, trace, work.dataset.bin_ns)
+                write_trace(path, trace, work.dataset.bin_ns, work=work)
             elif fmt == "parameters":
-                path = write_point_table(folder / f"{stem}_parameters.csv", trace)
+                path = write_point_table(folder / f"{stem}_parameters.csv", trace, work=work)
             else:
                 path = write_point_zip(folder / f"{stem}_point.zip", work, trace)
         else:

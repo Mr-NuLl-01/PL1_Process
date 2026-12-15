@@ -2,6 +2,8 @@ import {
   applyStyle, autoRange, clamp, decodeMap, drawHistogram, drawMap, drawTrace,
   gradient, int, isCategory, mapPoint, num,
 } from './plots.js';
+import {openText} from './textdata.js';
+import {openProtocol, nominalStart} from './protocol.js';
 
 const $ = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
@@ -137,7 +139,7 @@ function orderAt(m,index){
   const label=m.key==='used_components'?orderName(k):'未选 · '+orderName(k);
   return {label,note:k<m.order_index?orderName(m.order_index)+'：'+detail:'采用'+orderName(k)};
 }
-const gateNames={local_after:'逐点峰后 · 默认',local_peak:'逐点峰道 · 从峰起',
+const gateNames={local_aligned:'逐点峰后 · 按整组',local_after:'逐点峰后 · 默认',local_peak:'逐点峰道 · 从峰起',
   shared:'全图峰后 · 共用起点',manual:'手动 · 共用区间'};
 const dirty=()=>Boolean(app.ws.fit && (app.invalidSettings ||
   Object.keys(app.cfg).some(k=>app.cfg[k]!==app.ws.fit.settings[k])));
@@ -223,21 +225,24 @@ function drawDecay(window=null) {
   const desc=t.source==='map'?'整图原结果'+(t.settings.radius?' · 邻域':''):
     app.point.roi?'选区求和':t.settings.radius?'邻域求和':'单点';
   const compare=t.settings.model_choice==='bic'&&t.settings.components>1;
+  const projected=t.settings.export_axis,weighted=t.settings.loss==='measured_wls';
   $('trace-desc').textContent=desc+' · '+int(t.total);
   $('trace-desc').title=compare?'同窗择优 · 最多 '+t.settings.components+' 阶；未选中的分量留空。':'当前空间范围内的总光子数。';
   let text;
   if(v.valid) {
-    const tau=n===1?'τ':'τᵢ';
+    const tau=projected?'外推 τ':n===1?'τ':'τᵢ';
     text=(compare?`<span class="chosen-order" title="采用阶数 / 请求上限；详情可比较各阶 BIC">选 ${n}/${t.settings.components} 阶</span>`:'')
-      +`<span class="fit-tau">${tau}<b>${num(v.tau_int)} ns</b></span>`;
-    if(n===1)text+=`<span>标准误 <b>${num(v.tau_se_1,3)}</b></span>`;
+      +`<span class="fit-tau">${tau}<b>${num(projected?v.tau_export_int:v.tau_int)} ns</b></span>`;
+    if(projected)text+=`<span title="原生门起点强度加权寿命">τᵢ <b>${num(v.tau_int)} ns</b></span>`;
+    else if(n===1)text+=`<span>标准误 <b>${num(v.tau_se_1,3)}</b></span>`;
     else text+=`<span>τₐ <b>${num(v.tau_amp)} ns</b></span>`;
-    text+=`<span class="minor">D/ν <b>${num(v.quality,3)}</b></span><span class="bg-result" title="当前空间求和范围内，每原生时间道的期望背景计数">背景/道 <b>${num(v.background,4)}</b></span>`;
+    text+=`<span class="minor">${weighted?'WLS':'D'}/ν <b>${num(weighted?v.wls_reduced:v.quality,3)}</b></span><span class="bg-result" title="当前空间求和范围内，每原生时间道的期望背景计数">背景/道 <b>${num(v.background,4)}</b></span>`;
     const check=t.background_check;
     text+=`<span class="minor quiet" title="拟合窗口内的原生零计数道">零道 <b>${int(check.zero_bins)}/${t.settings.stop-t.settings.start}</b></span>`;
     if(Array.from({length:n},(_,i)=>i+1).some(i=>v['tau_se_'+i]>=.5*v['tau_'+i]))
       text+='<span class="bad" title="至少一个寿命分量的标准误不小于该寿命的一半">弱约束</span>';
   } else text=`<span class="bad">${htmlEscape(t.reason)}</span><span>查看拟合详情</span>`;
+  if(t.background_check.pooled_reference?.drift)text+='<span class="bad">全图暗窗有趋势</span>';
   if(t.gate_check.before_peak)text+='<span class="bad">起点早于局部峰</span>';
   $('details').innerHTML=text+'<i data-icon="right"></i>';icons($('details'));
 }
@@ -303,6 +308,13 @@ function showEdgeHint() {
 function minimumGroups(cfg){
   return 2*(cfg.model_choice==='bic'?1:cfg.components)+1+(cfg.background==null?1:0);
 }
+function methodLabel(cfg){
+  const wls=cfg.loss==='measured_wls';
+  $('protocol-open').textContent=(wls?'实测加权':'Poisson')+(cfg.export_axis?' · 外推':'')+' · 选窗与对照';
+  $('protocol-open').dataset.active=String(wls||!!cfg.export_axis);
+  $('model-choice').options[0].disabled=wls||cfg.export_axis;
+  if(wls||cfg.export_axis)$('model-choice').value='strict';
+}
 function showOrder() {
   const k=+$('components').querySelector('.active').dataset.value;
   $('order-options').hidden=k<2;
@@ -328,7 +340,7 @@ function showBackground() {
 function applyControls() {
   const cfg=app.cfg;
   seg('components',cfg.components);seg('units',app.units);
-  $('model-choice').value=cfg.model_choice||'strict';showOrder();
+  $('model-choice').value=cfg.model_choice||'strict';methodLabel(cfg);showOrder();
   $('gate-mode').value=cfg.gate_mode||'manual';
   $('rebin').value=cfg.rebin;$('radius').value=cfg.radius;$('backend').value=cfg.backend;
   $('min-counts').value=cfg.min_counts;$('background').value=cfg.background??'';
@@ -350,8 +362,7 @@ function readControls(report=true) {
   app.invalidSettings=false;
   const endpoint=id=>Math.round($(id).valueAsNumber/(app.units==='ns'?app.ws.dt:1));
   const mode=$('gate-mode').value;
-  const nominal=app.ws.peak<0?app.ws.defaults.stop-1:
-    Math.min(app.ws.defaults.stop-1,app.ws.peak+(mode==='local_peak'?0:+$('rebin').value));
+  const nominal=nominalStart(app.ws,mode,+$('rebin').value);
   const cfg={...app.cfg,gate_mode:mode,start:mode==='manual'?endpoint('start'):nominal,stop:endpoint('stop'),
     components:+$('components').querySelector('.active').dataset.value,
     model_choice:$('model-choice').value,
@@ -361,6 +372,11 @@ function readControls(report=true) {
     tau_min_ns:nullable('tau-min'),tau_max_ns:nullable('tau-max'),
     max_iter:$('iterations').valueAsNumber};
   cfg.occupied_stop=Boolean(cfg.occupied_stop&&app.ws.meta.occupied_span?.[1]===cfg.stop);
+  if(cfg.export_axis&&(cfg.gate_mode!=='manual'||cfg.start%cfg.rebin||cfg.stop%cfg.rebin)){
+    cfg.export_axis=false;
+    say('区间已不是共用的完整时间组，已关闭额外的外推层。拟合方法保持不变。',true);
+  }
+  methodLabel(cfg);
   app.cfg=cfg;app.radius=cfg.radius;
   windowLabels();runStatus();drawMaps();
   return true;
@@ -494,7 +510,7 @@ async function poll(job) {
     }
     if(result.stage==='done') {
       const old=layerFor(1);
-      const prefer=app.ws.fit?old:'tau_int';
+      const prefer=result.fit.settings.export_axis?'tau_export_int':app.ws.fit?old:'tau_int';
       await layerUpdate(result,prefer);
       if(app.traceSource==='map')await getPoint();
       if(!result.fit.valid)say('没有像素通过检查。请查看状态码图并调整窗口、模型或计数阈值。',true);
@@ -518,8 +534,22 @@ click('cancel',async()=>{
   try {await post('cancel',{job:app.job.job});}
   catch(e){error(e);}
 });
-async function activate(workspace) {
+function showFrameControls(ws) {
+  const multi=ws.meta.frame_count>1;
+  $('frame-controls').hidden=!multi;
+  $('frame-index').disabled=!multi;
+  $('channel-row').hidden=multi; // The supported frame layout is single-channel.
+  if(!multi)return;
+  const current=ws.meta.frame+1, count=ws.meta.frame_count;
+  $('frame-index').max=count;
+  $('frame-index').value=current;
+  $('frame-prev').disabled=current===1;
+  $('frame-next').disabled=current===count;
+  $('frame-caption').textContent=ws.channels[ws.channel]+' · 第 '+current+' / '+count+' 帧';
+}
+async function activate(workspace,fromFrame=false) {
   const request=++serial;
+  const previous=fromFrame?{point:app.point,cfg:app.cfg,meta:app.ws.meta,valid:!app.invalidSettings}:null;
   clearTimeout(traceTimer);pointRequest++;
   Object.assign(app,{ws:workspace,invalidSettings:false,trace:null,maps:[null,null],geo:[null,null],zoom:1,
     focus:null,styles:{},figures:{},histSettings:{},histResult:{},viewport:null,traceSource:'live',active:0,point:{x:Math.floor(workspace.width/2),y:Math.floor(workspace.height/2)}});
@@ -542,53 +572,81 @@ async function activate(workspace) {
   options($('channel'),ws.channels.map((label,i)=>[i,label]),ws.channel);
   $('series-label').hidden=ws.meta.series_count===1;
   $('series').max=ws.meta.series_count;$('series').value=ws.meta.series+1;
+  showFrameControls(ws);
   $('px').max=ws.width-1;$('py').max=ws.height-1;
   app.cfg={...(ws.running?.settings||ws.fit?.settings||ws.defaults)};
   app.edgeBefore=null;
   if(ws.has_trace&&!ws.running&&!ws.fit)app.cfg.model_choice='bic';
   delete app.cfg.dt_ns;
+  if(previous){
+    // Same verified geometry. Carry the point/ROI and matched settings,
+    // never a peak, an unconfirmed edge or the previous fit's arrays.
+    app.point=previous.point;
+    if(previous.valid&&!previous.cfg.occupied_stop&&
+        JSON.stringify(previous.meta.active_bins)===JSON.stringify(ws.meta.active_bins)){
+      app.cfg={...previous.cfg};
+      if(app.cfg.gate_mode!=='manual'){
+        app.cfg.start=nominalStart(ws,app.cfg.gate_mode,app.cfg.rebin);
+      }
+    }else say('本帧已重新检查采集边界并恢复默认参数，请核对拟合窗口。');
+  }
   if(!ws.running&&!ws.fit&&ws.meta.synthetic&&ws.channels.length===2)app.cfg.components=2;
   options($('rebin'),ws.resolutions.map(({res,rebin})=>[rebin,
     `${res} 道 · ${num(ws.dt*rebin*1000,5)} ps${rebin===1?'（原生）':' / ×'+rebin}`]),app.cfg.rebin);
   $('backend').options[0].textContent=app.meta.cuda?'自动 · CUDA 可用':'自动 · CPU';
   $('backend').options[2].disabled=!app.meta.cuda;
   $('backend').title=app.meta.cuda_note;
-  app.select='point';seg('select-mode','point');
-  updateLayerList('tau_int');if(ws.has_trace)applyControls();pointFields();lockJob(null);
+  app.select=app.point.roi?'area':'point';seg('select-mode',app.select);
+  updateLayerList(ws.fit?.settings.export_axis?'tau_export_int':'tau_int');if(ws.has_trace)applyControls();pointFields();lockJob(null);
   await Promise.all([refreshMap(0),refreshMap(1),getPoint()]);
   if(request!==serial)return;
   setActive(0);pointFields();runStatus();
   if(ws.running) {lockJob(ws.running);poll(ws.running);}
-  else if(ws.meta.synthetic&&!ws.fit&&ws.height*ws.width*ws.n<30e6)await runMap();
+  else if(!app.meta.open_txt&&ws.meta.synthetic&&!(ws.meta.frame_count>1)&&!ws.fit&&ws.height*ws.width*ws.n<30e6)await runMap();
 }
-async function switchData(promise) {
+async function switchData(promise,fromFrame=false) {
   if(app.job||app.loading)return;
-  dialog.close();block('正在打开本机数据…');
-  try {await activate(await promise());}
+  dialog.close();block(fromFrame?'正在校验计数流并载入所选帧…':'正在打开本机数据…');
+  try {await activate(await promise(),fromFrame);}
   catch(e) {
     $('channel').value=app.ws.channel;$('series').value=app.ws.meta.series+1;
+    showFrameControls(app.ws);
     say(e.message,true);
   } finally {block();}
 }
 function demo(index){return switchData(()=>post('demo',{index}));}
+function showText(files=[]){
+  const {epoch,rev,metrics,meta}=app.ws;
+  const keys=['tau_int','tau_amp','tau_export_int','tau_1','tau_2','tau_3',
+    'tiff_lifetime','intensity','tiff_intensity'];
+  const layers=metrics.filter(m=>keys.includes(m.key)&&!isStale(m.key)&&!meta.normalized_from_source&&
+    !(m.key==='tiff_lifetime'&&app.ws.phasor_block))
+    .map(m=>m.key==='tiff_intensity'&&meta.source_unit?
+      {...m,units:meta.source_unit.trim().toLowerCase()}:m)
+    .filter(m=>m.key!=='tiff_intensity'||['counts','a.u.'].includes(m.units));
+  openText({modal,post,epoch,rev,layers,synthetic:meta.synthetic},files);
+}
 function openDialog() {
   if(app.job||app.loading)return;
-  modal('打开数据',`<button class="file-target" id="choose"><i data-icon="folder"></i><b>选择本机文件</b><small>TDFlim（可附同名 SET）或单页数值 TIFF</small></button>
+  modal('打开数据',`<button class="file-target" id="choose"><i data-icon="folder"></i><b>选择本机文件</b><small>TDFlim（可附同名 SET） / 单页数值 TIFF / TXT</small></button>
+    ${menu('text-open','curve','TXT · 曲线与分布','查看设备导出、叠加两份直方图或重拟合单点')}
     <p class="hint" style="margin-top:10px">也可以直接将文件拖进工作台。数据留在本机，原件不会被修改。切换数据前请导出需要保留的分析结果。</p>
     <h3>试用原生格式示例</h3>
     ${menu('demo0','curve','螺旋光场 · 单通道','Helix  /  单指数 · 96 × 72')}
     ${menu('demo1','layers','晶粒镶嵌 · 双通道','Mosaic  /  双指数 · 80 × 64')}`);
+  click('text-open',()=>showText());
   click('choose',()=>$('files').click());click('demo0',()=>demo(0));click('demo1',()=>demo(1));
 }
 function importFiles(files) {
   if(app.job||app.loading)return say('请先完成或取消当前计算。',true);
   const list=[...files];
+  if(list.length&&list.every(f=>/\.txt$/i.test(f.name)))return showText(list);
   if(list.length===1&&/\.tiff?$/i.test(list[0].name))return importTiff(list[0]);
   const raw=list.filter(f=>/\.(iss-)?tdflim$/i.test(f.name));
   const sets=list.filter(f=>/\.set$/i.test(f.name));
   const bad=msg=>error(new Error(msg));
   if(raw.length!==1||sets.length>1||list.length!==raw.length+sets.length)
-    return bad('请选一份原始 TDFlim（可附同名 SET），或一份单页数值 TIFF。');
+    return bad('请选一份 TDFlim（可附同名 SET）、单页数值 TIFF、TXT 曲线，或一至两份 TXT 直方图。');
   if(sets.length&&sets[0].name.slice(0,-4).toLowerCase()!==raw[0].name.replace(/\.(iss-)?tdflim$/i,'').toLowerCase())
     return bad('SET 与主文件名称不一致。请核对后重选，或单独打开主文件。');
   if(!raw[0].size||sets[0]?.size===0)return bad('文件为空，请检查文件是否完整。');
@@ -626,6 +684,30 @@ document.addEventListener('dragenter',e=>{
 document.addEventListener('dragover',e=>{e.preventDefault();});
 document.addEventListener('dragleave',()=>{if(--dropCount<=0){dropCount=0;$('drop').hidden=true;}});
 document.addEventListener('drop',e=>{e.preventDefault();dropCount=0;$('drop').hidden=true;importFiles(e.dataTransfer.files);});
+function switchFrame(number) {
+  const ws=app.ws, m=ws.meta;
+  showFrameControls(ws); // Input and caption must describe the committed frame until success.
+  if(app.job||app.loading||dialog.open||!(m.frame_count>1)||number===m.frame+1)return;
+  if(!Number.isInteger(number)||number<1||number>m.frame_count)
+    return say('帧号须为 1 到 '+m.frame_count+' 之间的整数。',true);
+  const select=()=>switchData(()=>post('select',{frame:number-1,channel:ws.channel}),true);
+  if(!ws.fit&&!ws.comparison&&!ws.experimental)return select();
+  modal('切到第 '+number+' 帧？',
+    '<p>第 '+(m.frame+1)+' 帧的拟合、参考图和分析图层会清除。需要保留的话，请先导出。原始文件不会改变。</p>'+
+    '<div class="d-action"><button id="frame-stay" class="text-btn">留在当前帧</button>'+
+    '<button id="frame-apply" class="button primary">切换帧</button></div>');
+  click('frame-stay',()=>dialog.close());
+  click('frame-apply',select);
+}
+click('frame-prev',()=>switchFrame(app.ws.meta.frame));
+click('frame-next',()=>switchFrame(app.ws.meta.frame+2));
+on('frame-index','change',e=>switchFrame(e.target.valueAsNumber));
+on('frame-index','keydown',e=>{
+  if(e.key==='Escape')showFrameControls(app.ws);
+  if(e.key==='Enter'){
+    e.preventDefault();e.stopPropagation();switchFrame(e.target.valueAsNumber);
+  }
+});
 for(const id of ['channel','series'])on(id,'change',()=>{
   const channel=+$('channel').value,series=$('series').valueAsNumber-1;
   switchData(()=>post('select',{channel,series}));
@@ -645,6 +727,13 @@ click('edge-use',()=>{
   app.cfg.occupied_stop=use;
   app.cfg.stop=use?hi:(app.edgeBefore??app.ws.defaults.stop);
   windowLabels();paramsChanged();
+});
+click('protocol-open',()=>{
+  if(!app.ws?.has_trace||app.loading||app.job)return;
+  openProtocol({app,modal,post,dialog,num,htmlEscape,apply:settings=>{
+    app.cfg=settings;app.edgeBefore=null;applyControls();paramsChanged();
+    say('已应用到当前点；需要整图时请重新点击拟合。');
+  }});
 });
 click('bg-tail',()=>{
   const span=app.ws.meta.occupied_span;
@@ -826,6 +915,10 @@ async function editTrace(changes,undo=false){
   if(!canEditTrace())return;
   const before={...app.cfg},cfg={...before,...changes};
   if(cfg.gate_mode==='manual'){
+    if(cfg.export_axis&&cfg.rebin>1){
+      const [lo,hi]=app.ws.meta.active_bins||[0,app.ws.n], r=cfg.rebin;
+      for(const k of ['start','stop'])cfg[k]=clamp(Math.round(cfg[k]/r),Math.ceil(lo/r),Math.floor(hi/r))*r;
+    }
     const required=minimumGroups(cfg);
     if(Math.ceil((cfg.stop-cfg.start)/cfg.rebin)<required)
       return editNotice(`请扩大拟合区间，至少需要 ${required} 个合并时间点。`,true);
@@ -1182,6 +1275,7 @@ function metadata() {
     ['原始边界',m.bounds_um?m.bounds_um.map(v=>num(v,6)).join(', ')+' µm（左、上、右、下）':'—'],
     ['当前通道',ws.channels[ws.channel]+' / '+ws.channels.length+' 个通道'],
     ['时间序列',`${m.series+1} / ${m.series_count}`],
+    ...(m.frame_count>1?[['当前采集帧',`${m.frame+1} / ${m.frame_count} · 仅此帧`]]:[]),
     ['总光子数',int(ws.total)],['ADC 道数',int(ws.n)],
     ['采样间隔',num(ws.dt*1000,8)+' ps'],['TAC 范围',num(m.tac_ns,9)+' ns'],
     ['全图峰位',ws.peak<0?'未定位':`bin ${ws.peak} · ${num(ws.peak*ws.dt,5)} ns`],
@@ -1216,6 +1310,7 @@ function backgroundDetails(t){
     <p class="hint">拟合区共 ${check.zero_bins} 个零道；合并后 ${check.zero_groups} 个零计数组。空间共 ${check.pixels} 像素；
     平均背景 ${num(check.per_pixel,5)} / 像素 / 道。每完整 ×${cfg.rebin} 组的背景为 ${num(check.per_full_group,5)}，末组按实际宽度计算。</p>
     ${check.reference?'<p class="hint">绿色区域作为独立背景观测，与衰减区联合拟合。暗窗均值不是硬约束；缺少明显趋势也不能证明完全无信号。</p>':''}
+    ${check.pooled_reference?.drift?`<div class="note warn">整帧暗窗仍有明显趋势。按全部像素各计一次，前后半段均值 ${num(check.pooled_reference.early,6)} / ${num(check.pooled_reference.late,6)}。请核对慢尾、前一脉冲和参考区。</div>`:''}
     ${check.late?.drift?'<div class="note warn">末段仍有明显变化，请检查是否有长寿命尾部、反射或其他信号。</div>':''}
     ${coarse?'<div class="note warn">最短寿命接近或小于分组宽度。请提高 Res，对照从峰道或手动拟合，并核对仪器响应。</div>':''}
     ${v.valid&&v.quality>2?'<div class="note warn">偏差偏高，请检查反射峰、上升沿、暗窗和模型。寻峰忽略孤立尖峰不代表拟合删掉这些数据。</div>':''}
@@ -1237,7 +1332,7 @@ function orderDetails(t){
     <p class="hint">在同一组观测上比较，BIC 较小者优先。未采用的分量留空，不补 0。
     ${v.bic_gap==null?'没有第二个有效候选。':'前两名相差 '+num(v.bic_gap,4)+'；这不是置信度。'}</p>`:''}
     ${v.max_relative_se>=.5?'<div class="note warn">最大相对标准误 '+num(100*v.max_relative_se,4)+'%。数值收敛不等于测到了多个独立寿命。</div>':''}
-    ${t.source==='live'&&!app.point.roi&&!app.job?`<div class="trial-row">
+    ${t.source==='live'&&!app.point.roi&&!app.job&&c.loss!=='measured_wls'&&!c.export_axis?`<div class="trial-row">
        <button class="button" id="trial-choice">${compare?'按固定'+orderName(c.components)+'复算':'同窗比较 1–'+c.components+' 阶'}</button>
        <button class="button" id="trial-radius">${c.radius?'恢复单像素':'试算 5 × 5 邻域'}</button>
        </div><p class="hint">仅更新选点，整图不重算。邻域会合并空间信息，请勿当作独立单点。</p>`:''}`;
@@ -1253,6 +1348,7 @@ click('details',()=>{
   });
   const info=[
     ['像素范围',`(${t.bounds[0]}, ${t.bounds[1]}) 至 (${t.bounds[2]}, ${t.bounds[3]})`],
+    ['目标函数',cfg.loss==='measured_wls'?'实测加权 Σ(y−m)²/max(y,1)':'Poisson 计数似然'],
     ['起点策略',gateNames[cfg.gate_mode]],
     ['局部峰 / 全图峰',`${t.gate_check.local_peak??'未定位'} / ${t.gate_check.global_peak??'未定位'} bin`],
     ['T₂ 前实测最高道（首个）',`${t.gate_check.measured_max??'—'} bin`],
@@ -1260,18 +1356,26 @@ click('details',()=>{
     ['窗口内 / 全部光子',int(v.counts)+' / '+int(t.total)],
     ['振幅加权 τₐ',num(v.tau_amp,7)+' ns'],['强度加权 τᵢ',num(v.tau_int,7)+' ns'],
     ['背景估计方式',({joint:'逐点联合拟合',reference:'参考暗窗联合估计',fixed:'固定 · 手设或标定'})[t.background_check.mode]],
-    ['合计背景 / 原生道',num(v.background,6)],['偏差 / 自由度',num(v.quality,6)],['BIC（相对）',num(v.bic,6)],
+    ['合计背景 / 原生道',num(v.background,6)],['Poisson 偏差 / 自由度',num(v.quality,6)],
+    cfg.loss==='measured_wls'?['实测加权 / 自由度',num(v.wls_reduced,6)]:['BIC（相对）',num(v.bic,6)],
+    ...(cfg.export_axis?[
+      ['整组编号 · 含起不含止',`[${cfg.start/cfg.rebin}, ${cfg.stop/cfg.rebin})`],
+      ['外推 τ / 局部标准误',num(v.tau_export_int,7)+' / '+num(v.tau_export_se,5)+' ns'],
+      ['快慢振幅比放大 · log₁₀',num(v.origin_decades,6)],
+    ]:[]),
   ];
   modal(t.source==='map'?'整图拟合像素 · 原结果':'单点与选区拟合',`<p><span class="pill ${v.valid?'ok':'warm'}">${v.status} · ${htmlEscape(t.reason)}</span>　${htmlEscape(t.backend.toUpperCase())}</p>
     ${orderDetails(t)}
     <table class="analytic"><thead><tr><th>分量</th><th>τ / ns</th><th>标准误</th><th>振幅</th><th>α</th><th>f</th></tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(n=>'<td>'+n+'</td>').join('')+'</tr>').join('')}</tbody></table>
     ${table(info,true)}
+    ${cfg.export_axis?'<div class="note warn">对照层向前外推到 ADC 零时刻，再按首末刻度做强度加权。它可能对微弱的短寿命极为敏感，不能代替门起点 τᵢ 或独立物理校正。</div>':''}
+    ${cfg.loss==='measured_wls'?`<div class="note${t.background_check.low_groups?' warn':''}">实测加权拟合：共有 ${t.background_check.low_groups} 组少于 5 个光子。零计数保留，分母下限 1。稀疏计数建议用 Poisson 复核。</div>`:''}
     ${cfg.occupied_stop?'<div class="note">已试用跨通道的全零尾边作为当前拟合终点。该边界尚未通过 SET 证实。</div>':''}
     ${t.gate_check.before_peak?'<div class="note warn">当前起点早于可辨识的局部峰，可能拟合到上升沿。请改用逐点峰后或手动调整 T₁。</div>':''}
     <p class="hint">逐点模式在 T₂ 前寻找有连续计数支持的脉冲，再选附近的原生峰道。孤立尖峰可能与主峰不同。T₁ 是首道，不是合并组中心。模型拟合所有入选组，不强迫经过最高点。</p>
     ${cfg.components>1?'<div class="note">振幅以实际窗口首道为基准。即使各分量寿命不变，改变起点也会影响分量占比和加权寿命。跨像素比较时，请对照“实际拟合起点”图层，并用合适的共用门复核残差。</div>':''}
     ${backgroundDetails(t)}
-    <p class="hint">${t.source==='map'?'恢复自已完成的整图；采用该图当时的邻域与设置，不重新拟合。':'使用当前设置重新拟合。'} 分量按寿命从短到长排列。α 为首道计数振幅占比，f 按 A × τ 的传统权重计算（非有限窗实测光子占比）。标准误为局部 Fisher 估计，不等同于置信区间；若接近或大于 τ，该分量约束较弱。</p>
+    <p class="hint">${t.source==='map'?'恢复自已完成的整图；采用该图当时的邻域与设置，不重新拟合。':'使用当前设置重新拟合。'} 分量按寿命从短到长排列。α 为首道计数振幅占比，f 按 A × τ 的传统权重计算（非有限窗实测光子占比）。标准误为局部${cfg.loss==='measured_wls'?'加权曲率':' Fisher '}估计，不等同于置信区间；若接近或大于 τ，该分量约束较弱。</p>
     <div class="note">采用指数尾拟合，不含仪器响应函数再卷积。有效状态表示通过数值筛查，不保证物理模型唯一，也不表示复现了厂商寿命。</div>
     <div class="d-action"><button id="detail-parameters" class="button">参数 CSV</button>
       <button id="detail-trace" class="button">曲线 CSV</button>
@@ -1328,8 +1432,11 @@ function help(){
   modal('使用提示',`${cudaHelp()}
     <h3>01　打开与选点</h3>
     <p>打开一份原始文件，可同时选择同名 SET。左图是当前通道全时间窗内的光子总数。点击地图或用方向键换点；按住 Shift 拖动框选，曲线会汇总选区内所有像素。选区不会裁剪全图拟合。</p>
+    <p>多帧文件先选采集帧，切换前请保存结果。拖入 TXT 可看分布或重拟合 Measured；原 Fitted、Residual、IRF 只作对照。标签横轴和实际采样宽度可能不同，先核对单位。</p>
     <h3>02　从衰减尾段开始</h3>
     <p>默认在所选单点、邻域或选区的原生曲线上寻峰，再跳过一个合并宽度；全图则分别为每个像素寻峰。选“逐点峰道”可从峰道开始；如需跨像素比较固定时间段，选“全图峰后”或手动区间。全图峰未必等于局部峰。逐点峰只搜索至 T₂ 之前；全图峰按完整有效采集区定位。输入 T₁ 或拖动曲线边界可转为手动。请避开上升沿、反射和相邻脉冲。T₁ 含起点，T₂ 不含终点，bin 从 0 起。Res 表示整段采样合并后的道数；合并只求和，不插值。零计数参与泊松拟合，在对数图单列于 0 行。高密度曲线按相同的连续时间组显示计数、模型和残差均值；点击“放大”逐道检查，不改变拟合窗口、Res 或 CSV。</p>
+    <p>要和导出表逐组对照，选「逐点峰后 · 按整组」或手动填组号。例如峰在第 53 道，合并宽度为 4，按整组从第 56 道起，默认则从 57 起。时间窗左含右不含。</p>
+    <p>在「选窗与对照」试算起点、尾段和背景。光子少，先试 Poisson + 联合 B；高计数核对可切实测加权（固定阶数）。「另算对照寿命」会外推到 ADC 零时刻，短分量的误差可能被放大，并不替代门起点的寿命。保存配方后，再读回、试算、应用至当前点，最后单独跑全图。</p>
     <h3>03　先看残差，再看图</h3>
     <p>绿线是水平背景，橙线是背景加剩余信号。不强推到 0 或 1。在实时曲线拖动绿线，松手按每像素每原生道的固定 B 重新试算；整图原结果只读。定量请用已标定值或独立无信号区。全零尾边建议只改拟合 T₂，先核对 SET，别把慢尾当暗窗。</p>
     <p>多指数默认在同一窗口比较 1 到所选阶数，以通过筛查且 BIC 最小的模型为准。查看“实际指数阶数”和“最高阶原始状态”。分量图中浅黄表示采用了更低阶，格纹表示拟合未通过；悬停看原因。只要严格三阶可选“固定三指数”。点击曲线下数值栏看分量、相对标准误、末段对照与试算。邻域求和会降低空间分辨率。</p>
@@ -1372,11 +1479,13 @@ click('clear-reference',async()=>{
 });
 
 function fileMenu() {
-  modal('文件',`${menu('file-open','folder','打开数据','TDFlim / SET，或单页数值 TIFF')}
+  modal('文件',`${menu('file-open','folder','打开数据','TDFlim / SET、单页数值 TIFF 或 TXT')}
+    ${menu('file-text','curve','TXT · 曲线与分布','单点重拟合或分布对照，不改变当前地图')}
     ${menu('file-export','download','导出当前结果','图件、数值、直方图、曲线和完整分析包')}
     ${menu('file-about','info','当前文件信息','来源、像素单位、采集参数')}
     ${menu('file-exit','close','退出 PL1 Process','先保存有用结果；不修改原件')}`);
   click('file-open',openDialog);click('file-export',exportDialog);click('file-about',metadata);
+  click('file-text',()=>showText());
   click('file-exit',quitDialog);
 }
 function quitDialog(){
@@ -1497,6 +1606,7 @@ click('hist-settings',histogramSetup);
 function colorbarLabel(m){
   if(m.normalized||m.units==='1')return m.label+' (0–1)';
   if(['intensity','tiff_intensity'].includes(m.key))return 'Intensity (a.u.)';
+  if(m.key==='tau_export_int')return 'Extrapolated lifetime (ns)';
   if(['tau_amp','tau_int','tiff_lifetime'].includes(m.key))return 'Lifetime (ns)';
   return m.title+(m.units?' ('+m.units+')':'');
 }
@@ -1631,7 +1741,8 @@ function exportAvailability() {
 }
 function exportDialog(){
   if(!app.maps[0]||app.job||!readControls())return;
-  modal('导出结果',`<label>当前图层<select id="ex-layer"></select></label>
+  const m=app.ws.meta;
+  modal('导出结果'+(m.frame_count>1?' · 第 '+(m.frame+1)+' / '+m.frame_count+' 帧':''),`<label>当前图层<select id="ex-layer"></select></label>
     <p id="export-tip" class="hint" style="margin-top:9px"></p>
     <div class="d-grid">${menu('dl-tif','picture','数值 TIFF','32 位浮点 / 原始网格')}
       ${menu('dl-csv','grid','矩阵 CSV','Y 行 × X 列')}
@@ -1663,6 +1774,11 @@ async function init() {
     app.meta=await post('startup');
     await activate(app.meta.workspace);
     block();
+    if(app.meta.open_txt){
+      const {name,data}=app.meta.open_txt;
+      delete app.meta.open_txt;
+      showText([new File([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],name)]);
+    }
     setInterval(()=>{if(!app.loading)post('ping').catch(()=>{});},45000);
   } catch(e) {block(e.message);}
 }
