@@ -80,13 +80,12 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
     starts = peaks + (0 if mode == "local_peak" else cfg.rebin)
     # A failed detection or late peak must not jump to the beginning of
     # acquisition. Only manual mode can select an arbitrary interval.
-    p = 2*cfg.components + int(cfg.background is None)
-    usable = (peaks >= 0) & (starts + p*cfg.rebin < cfg.stop)
+    usable = (peaks >= 0) & (starts + (cfg.minimum_groups - 1)*cfg.rebin < cfg.stop)
     overlap = np.zeros(n, dtype=bool)
     if cfg.background_width:
         overlap = usable & (cfg.background_start < cfg.stop) & (cfg.background_stop > starts)
         usable &= ~overlap
-    result = fit._empty(n, cfg.components)
+    result = fit._empty(n, cfg.components, cfg.model_choice)
     result["peak_bin"] = np.where(peaks >= 0, peaks, np.nan)
     result["gate_start"] = np.where(usable, starts, np.nan)
     result["status"].fill(9)
@@ -97,6 +96,7 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
     if done:
         totals = data[..., active[0]:active[1]].sum(-1, dtype=np.float64).reshape(-1)
         result["status"][~usable & ((totals < cfg.min_counts) | (totals == 0))] = 1
+        fit._copy_rejection(result, ~usable)
         if progress:
             progress(done, n)
     backends, notes = [], []

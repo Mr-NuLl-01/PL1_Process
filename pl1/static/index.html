@@ -19,7 +19,7 @@
     <button id="help-menu" class="text-btn">帮助</button>
   </nav>
   <div class="source">
-    <button id="about-file" class="file-info" title="查看采集信息"><i data-icon="layers"></i><strong id="filename">正在载入…</strong><span id="synthetic" class="pill warm" hidden>合成示例</span><i data-icon="info"></i></button>
+    <button id="about-file" class="file-info" title="查看采集信息"><i data-icon="layers"></i><strong id="filename">正在载入…</strong><span id="synthetic" class="pill warm" hidden>合成示例</span><span id="file-notes" class="pill warm" hidden>采集提示</span><i data-icon="info"></i></button>
     <small id="dimensions" class="mono"></small>
   </div>
   <div class="actions">
@@ -56,6 +56,12 @@
             <button type="button" data-value="2">双指数</button>
             <button type="button" data-value="3">三指数</button>
           </div>
+          <div id="order-options" hidden>
+            <select id="model-choice" aria-label="指数阶数策略" title="择优时在完全相同的时间道和背景设置下比较有效候选；固定阶数不会降阶。">
+              <option value="bic">同窗择优 · 比较 BIC</option>
+              <option value="strict">固定阶数 · 不降阶</option>
+            </select>
+          </div>
         </div>
         <div class="separator"></div>
         <div class="field">
@@ -72,6 +78,9 @@
             <label><span class="prefix" title="不含终点">T₂</span><input id="stop" aria-label="拟合终点" type="number" min="1" step="1" required></label>
           </div>
           <div class="hint-row"><span id="window-caption"></span><button type="button" class="text-btn" id="peak" title="按当前单点、邻域或选区的实测曲线寻峰，从峰后一个合并宽度开始">逐点峰后</button></div>
+          <div id="edge-hint" role="status" hidden>
+            <span id="edge-note"></span><button id="edge-use" class="text-btn" type="button"></button>
+          </div>
         </div>
         <label>时间分辨率 <span class="subunit">Res</span><select id="rebin" aria-label="时间分辨率"></select></label>
         <div class="row">
@@ -83,7 +92,7 @@
             <select id="bg-mode" aria-describedby="bg-tip">
               <option value="joint">自动 · 逐点联合拟合</option>
               <option value="reference">参考暗窗 · 联合估计</option>
-              <option value="fixed">固定 · 已知暗计数</option>
+              <option value="fixed">固定 · 手设或拖动 B</option>
             </select>
           </label>
           <div id="bg-ref" hidden>
@@ -167,11 +176,15 @@
         <section class="panel decay">
           <div class="panel-head">
             <h2>衰减曲线</h2><span class="unit muted" id="trace-desc">TRPL</span>
-            <button class="text-btn" id="trace-expand" title="放大曲线、读取原生道与查看显示均值；不改变拟合和导出"><i data-icon="area"></i><span id="trace-density">放大</span></button>
-            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend"><i class="dot"></i>计数<i class="line"></i>拟合<i class="base"></i>背景</span>
+            <button class="text-btn" id="trace-expand" title="放大查看原生道、均值及局部细节"><i data-icon="area"></i><span id="trace-density">放大</span></button>
+            <div class="trace-actions" id="trace-actions" hidden>
+              <button class="text-btn trace-undo" title="撤销上一次曲线编辑（Ctrl + Z）">撤销</button>
+              <button class="text-btn trace-auto" title="恢复逐点自动估计背景，不改变拟合区间">自动 B</button>
+            </div>
+            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend" title="蓝点为实测，橙线为衰减信号加背景。绿线 B 表示当前空间范围内每完整组的背景；短末组单独标记。"><i class="dot"></i><span id="trace-count-unit">计数</span><i class="line"></i>总拟合<i class="base"></i>背景 B</span>
             <div class="seg tiny" id="yscale" role="group" aria-label="纵轴标度"><button data-value="log" class="active">对数</button><button data-value="linear">线性</button></div>
           </div>
-          <div class="chart-stage"><canvas id="trace" aria-label="荧光衰减曲线和计数残差，拖动选择拟合窗口"></canvas></div>
+          <div class="chart-stage"><canvas id="trace" tabindex="0" aria-label="荧光衰减曲线和残差，蓝线左右调区间，绿线上下调背景，Δ 零线调残差图高度"></canvas></div>
           <button class="trace-info" id="details" title="查看单点拟合详情"><span>尚未选择像素</span><i data-icon="right"></i></button>
         </section>
         <section class="panel distribution">

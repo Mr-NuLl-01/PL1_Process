@@ -7,7 +7,12 @@ published and a late browser request cannot silently export newer results.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import base64
+import json
+import math
+import os
 from pathlib import Path
+import tempfile
 import zipfile
 from threading import Event, RLock, Thread
 import time
@@ -26,6 +31,78 @@ from .tiff import open_source
 
 class Outdated(ValueError):
     """The browser view or data source no longer corresponds to this request."""
+
+
+_PERIOD_LOCK = RLock()
+_BUILTIN_PERIOD_NS = 100.0
+
+
+def _period_path():
+    # Stable across desktop restarts and the bridge's random loopback ports.
+    # Neither the name nor the location is accepted from the browser.
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "PL1-Process" / "phasor-periods.json"
+
+
+def _period_number(v):
+    if (type(v) not in (float, int) or not 1e-12 <= v <= 1e18 or not math.isfinite(v)):
+        raise ValueError("设备周期须为有限正数（ns）。")
+    return float(v)
+
+
+def _period_slot(v):
+    if type(v) is not int or not 1 <= v <= 4:
+        raise ValueError("请选择设备 1 至 4。")
+    return v
+
+
+def _read_periods():
+    # A malformed or inaccessible preference must never prevent importing
+    # data. Do not silently replace that file on the next save.
+    state = dict(active=1, periods=[None] * 4, fallback_ns=_BUILTIN_PERIOD_NS, warning="")
+    with _PERIOD_LOCK:
+        try:
+            with _period_path().open("rb") as stream:
+                raw = stream.read(1025)
+            if len(raw) > 1024:
+                raise ValueError
+            data = json.loads(raw)
+            if (not isinstance(data, dict) or set(data) != {"active", "periods"}
+                    or not isinstance(data["periods"], list) or len(data["periods"]) != 4):
+                raise ValueError
+            slots = [None if v is None else _period_number(v) for v in data["periods"]]
+            state.update(active=_period_slot(data["active"]), periods=slots)
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError, RuntimeError, OverflowError):
+            state["warning"] = "无法读取设备周期。先用临时值；请核对本机 phasor-periods.json 及权限。"
+    return state
+
+
+def _store_period(slot, value):
+    with _PERIOD_LOCK:
+        current = _read_periods()
+        if current["warning"]:
+            raise ValueError(current["warning"])
+        periods = current["periods"]
+        periods[slot - 1] = value
+        active = slot if value is not None else current["active"]
+        if periods[active - 1] is None:
+            active = next((i for i, v in enumerate(periods, 1) if v is not None), 1)
+        path = _period_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix="ph-", delete=False) as tmp:
+            pending = Path(tmp.name)
+        try:
+            pending.write_text(json.dumps(dict(active=active, periods=periods), allow_nan=False),
+                               encoding="ascii")
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+        return _read_periods()
 
 
 @dataclass
@@ -128,7 +205,8 @@ class Workspace:
     def description(self):
         with self._lock:
             data = self.work.describe()
-            data.update(name=self.label, epoch=self._data_epoch, **self._layers())
+            data.update(name=self.label, epoch=self._data_epoch, phasor_defaults=_read_periods(),
+                        **self._layers())
             if self.job and self.job.stage == "running":
                 data["running"] = self.job.describe()
             return data
@@ -145,6 +223,10 @@ class Workspace:
                 settings=run.settings.dump(), counts=dict(zip(codes.tolist(), counts.tolist())),
                 valid=int(run.result.maps["valid"].sum()), metrics=list(run.result.maps),
             )
+            if "used_components" in run.result.maps:
+                summary["order_counts"] = np.bincount(
+                    run.result.maps["used_components"].ravel(), minlength=4).tolist()
+                summary["weak"] = int(np.count_nonzero(run.result.maps["max_relative_se"] >= .5))
         items.extend(self.explore)
         items.extend(self.reference)
         return dict(rev=self._rev, metrics=[self.work.metric(k) for k in items], fit=summary,
@@ -172,6 +254,24 @@ class Workspace:
             self._check(data, revision=True)
             key = data["key"]
             values, meta = self._array(key), self.work.metric(key)
+            run = self.run
+        # UI-only support mask. A missing third lifetime can mean that
+        # the valid model has two components, not that the pixel failed.
+        # Never replace its NaN by a fabricated zero in the numerical map.
+        base, _, suffix = key.rpartition("_")
+        if run and "used_components" in run.result.maps and (
+                key == "used_components" or
+                (base in {"amp", "tau", "tau_se", "alpha", "fraction"} and suffix in {"1", "2", "3"})):
+            maps = run.result.maps
+            top = run.settings.fit.components
+            order = top if key == "used_components" else int(suffix)
+            status = maps.get("requested_status" if order == top else f"status_{order}", maps["status"])
+            # Two low bits: chosen order (0 means no fit). Upper bits:
+            # screening status for this order, or the final rejection code.
+            used = maps["used_components"]
+            packed = ((np.where(used > 0, status, maps["status"]) << 2) | used).astype("u1")
+            meta = {**meta, "order_index": order,
+                    "order_bits": base64.b64encode(packed.tobytes()).decode("ascii")}
         return map_payload(key, values, data.get("normalized", False), data.get("bins", 64), meta=meta)
 
     def histogram(self, data):
@@ -194,6 +294,20 @@ class Workspace:
             return work.map_point(data["point"], run)
         return work.point(data["point"], make_settings(work.dataset, data["settings"]))
 
+    def phasor_defaults(self, data):
+        """The only write path for period presets. No paths, labels or measurements."""
+        with self._lock:
+            self._check(data, revision=True)
+            op = data.get("action")
+            allowed = {"epoch", "rev", "action", "slot"}
+            if op == "save":
+                allowed.add("period_ns")
+            if op not in ("save", "clear") or set(data) != allowed:
+                raise ValueError("请明确选择保存或清除指定设备周期。")
+            slot = _period_slot(data["slot"])
+            value = _period_number(data["period_ns"]) if op == "save" else None
+            return _store_period(slot, value)
+
     def phasor(self, data):
         from .phasor import lifetime_phasor_payload, phasor_payload
         with self._lock:
@@ -202,13 +316,41 @@ class Workspace:
         params = data.get("params")
         if not isinstance(params, dict):
             raise ValueError("请提供相量参数。")
+        preset = None
+        if "period_slot" in data:
+            slot = _period_slot(data["period_slot"])
+            saved = _read_periods()["periods"][slot - 1]
+            period = saved if saved is not None else _BUILTIN_PERIOD_NS
+            if (_period_number(params.get("period_ns")) != period
+                    or params.get("repetition_mhz") is not None):
+                raise Outdated("设备周期已变化，请重新打开数据或手动填写本次周期。")
+            preset = "device_default" if saved is not None else "provisional"
+            if preset == "provisional" and params.get("reference") is not None:
+                raise ValueError("校正前请先核实并输入实际周期，或明确保存设备周期。")
         if not work.has_trace:
             if work.phasor_block:
                 raise ValueError(work.phasor_block)
             if set(params) - {"period_ns", "repetition_mhz", "harmonic"}:
                 raise ValueError("寿命等效投影仅接受激发周期或重复频率及谐波；它不包含实测时间道。")
-            return lifetime_phasor_payload(work.plane.values, **params)
-        return phasor_payload(work.counts, work.dataset.bin_ns, **params)
+            result = lifetime_phasor_payload(work.plane.values, **params)
+        else:
+            if set(params) - {"period_ns", "repetition_mhz", "harmonic", "start", "stop",
+                              "origin_ns", "min_counts", "background", "reference"}:
+                raise ValueError("原始相量参数无效。")
+            meta = work.dataset.metadata
+            dt = work.dataset.bin_ns
+            result = phasor_payload(work.counts, dt, active_bins=meta.get("active_bins"),
+                                     occupied_span=meta.get("occupied_span"), **params)
+            cfg = result["config"]
+            if data.get("align_peak") is True:
+                peak = int(np.argmax(work.global_trace))
+                if (not work.global_trace[peak] or cfg["irf_corrected"]
+                        or not math.isclose((peak + .5) * dt, cfg["origin_ns"], rel_tol=1e-12)):
+                    raise ValueError("峰道中心与当前数据不符，请重新选择零点。")
+                cfg.update(origin_source="peak_center", peak_bin=peak)
+        if preset:
+            result["config"].update(period_source=preset, device_slot=slot)
+        return result
 
     def experimental(self, data):
         with self._lock:
@@ -433,8 +575,7 @@ def _figure(work, folder, prefix, key, arr, fmt, view, opts=None):
         colorbar=opts.get("colorbar", True), colorbar_only=opts.get("colorbar_only", False),
         pixel_size_um=pitch, scale_um=opts.get("scale_um"), crop=opts.get("crop"),
         dpi=opts.get("dpi", 300), units=m["units"],
-        categories=({"status": fit.STATUS, "valid": {0: "invalid", 1: "valid"}}.get(key)
-                    if not normalized else None),
+        categories=fit.categories(key) if not normalized else None,
     )
     tag = "_norm" if normalized else ""
     if fmt == "figure_pair":

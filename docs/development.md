@@ -1,4 +1,4 @@
-# PL1 Process 2.1 · 开发与复现
+# PL1 Process 2.2 · 开发与复现
 
 ## 开发环境
 
@@ -95,7 +95,7 @@ python -m pl1 run examples/Helix_mono.iss-tdflim -o check_auto --res 256 --gate 
 python -m pl1 run examples/Helix_mono.iss-tdflim -o check_dark --res 256 --gate shared --background-window 0 16 --point 48 36
 ```
 
-`Analysis.describe()["defaults"]` 是 GUI 默认设置；旧 Python 调用直接向 `make_settings` 提供起止而未指定 `gate_mode` 时仍为 manual。参考暗窗、填充区、时间锚点、状态 8–10 见[拟合说明](fitting.md)。`tests/test_background_gate.py` 只用合成数据，包含稀疏计数局部极值、强背景短脉冲、不同像素峰位、末尾不完整组以及真实 CLI 入口回归。
+`Analysis.describe()["defaults"]` 是后端默认值，新载入的 GUI 在其基础上把 `model_choice` 设为 `bic`；旧 Python 调用直接向 `make_settings` 提供起止而未指定 `gate_mode` 时仍为 manual。参考暗窗、填充区、时间锚点、状态 8–10 见[拟合说明](fitting.md)。`tests/test_background_gate.py` 只用合成数据，包含稀疏计数局部极值、强背景短脉冲、不同像素峰位、末尾不完整组以及真实 CLI 入口回归。
 
 ## 本机桥接与状态一致性
 
@@ -166,3 +166,18 @@ python scripts/build_windows.py --embedded-dir runtime-inputs --output dist-offl
 ### 发布与隐私
 
 只提交源代码、测试、文档和工作流。`.gitignore` 是额外保护，不替代发布前的逐文件复核。不要把测量文件、原厂图片、日志、测试截图、样本文件名和真实数据衍生结果提交仓库或自动上传到 CI。发布测试数据只运行 `make_examples`，不要将其他目录递归加入交付包。用户自己的导出文件同样属于实验数据。
+
+
+## 2.2 回归入口
+
+`python scripts/gui_smoke.py` 启动独立本机程序和 Chromium，依次检查原工作流、`gui_model_v22.py` 的选阶和导入、`gui_trace_v22.py` 的曲线编辑。传 `--executable path/to/PL1_Process.exe` 改测冻结程序，`--screenshots out/gui` 保存合成截图。默认三套都跑；只为排查旧场景时用 `--core-only`。另可 `python scripts/gui_trace_v22.py --scale 1.25` 复查高 DPI 坐标。每个场景使用隔离的周期设置目录，不写入真实设备默认值。
+
+`tests/test_model_choice.py` 构造单、双、三分量和边界突变样本，检查同窗比较、失败分离、逐像素回放、区域求和与 CLI 报告。`tests/test_phasor_v22.py` 检查周期来源、标准样复数比值、缺口和不匹配保护。没有 GPU 时 CUDA 专项会跳过，不能把 CPU 通过写成 CUDA 实机验收。
+
+合成图请用 `scripts/gui_smoke.py` 的输出重建。仓库的 `docs/assets/README.md` 列出文件名。不要把工作目录、下载目录、用户原件、实测派生图、日志、设备周期配置或临时分析结果递归放入发行包。
+
+源码的 `docs/manual.html` 用相对路径引用 `docs/assets`，不发网络请求。构建时自动把列入清单的 PNG 无损嵌入便携版 HTML。需要单独生成时，在源码根目录执行：
+
+```powershell
+python -c "from pathlib import Path; from scripts.build_windows import standalone_manual; Path('PL1_manual.html').write_text(standalone_manual(), encoding='utf-8')"
+```

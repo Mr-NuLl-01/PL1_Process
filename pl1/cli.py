@@ -58,11 +58,15 @@ def arguments():
     run.add_argument("-o", "--output", type=Path, required=True, help="输出到空目录或新目录")
     run.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
     run.add_argument("--components", type=int, choices=(1, 2, 3), default=1)
+    run.add_argument("--model-choice", choices=("strict", "bic"), default="strict",
+                     help="strict 固定阶数；bic 在同一组观测上比较 1 至指定阶数，不补造缺失分量")
     gate = run.add_mutually_exclusive_group()
     gate.add_argument("--start", type=int, help="手动共享起始道，从 0 开始，覆盖逐点寻峰")
     gate.add_argument("--gate", choices=("local-after", "local-peak", "shared"),
                       help="逐点峰后一组（默认）、逐点峰道或全通道共用全图峰后一组")
     run.add_argument("--stop", type=int, help="原生结束道，不含该道")
+    run.add_argument("--use-occupied-stop", action="store_true",
+                     help="仅在人工核对后，试用多通道全零尾边界作 T₂（不改变原始数据）")
     resolution = run.add_mutually_exclusive_group()
     resolution.add_argument("--rebin", type=int, help="时间合并宽度，默认近 256 道")
     resolution.add_argument("--res", type=int, help="时间分辨率，须为原生总道数的因数")
@@ -182,6 +186,11 @@ def _run(args):
             params[key] = getattr(args, key)
     if args.background_window is not None:
         params["background_start"], params["background_stop"] = args.background_window
+    if args.use_occupied_stop:
+        span = dataset.metadata.get("occupied_span")
+        if args.stop is not None or not span or span[1] >= work.n:
+            raise ValueError("--use-occupied-stop 仅在发现全零尾边界且未指定 --stop 时可用")
+        params.update(stop=span[1], occupied_stop=True)
     if args.res is not None:
         if args.res < 1 or work.n % args.res:
             raise ValueError("Res 应为原始 ADC 道数的正因数")

@@ -9,7 +9,8 @@ export const num = (x, digits = 4) => {
     : String(+x.toPrecision(digits));
 };
 export const int = value => Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
-export const isCategory = key => key === 'status' || key === 'valid';
+const categories = new Map([['status',11],['requested_status',11],['status_1',11],['status_2',11],['valid',1],['used_components',3]]);
+export const isCategory = key => categories.has(key);
 const fonts = '"Cascadia Mono",Consolas,"Noto Sans Mono",monospace';
 const muted = '#63728b', grid = '#e9eef5', axis = '#c7d0de', ink = '#304059';
 const measurement = '#4365db', model = '#e46730', residual = '#697dbf';
@@ -44,13 +45,18 @@ export function decodeMap(payload) {
   const bytes = new Uint8Array(str.length);
   for (let i=0;i<str.length;i++) bytes[i] = str.charCodeAt(i);
   payload.data = new Float64Array(bytes.buffer);
+  if(payload.order_bits){
+    const bits=atob(payload.order_bits);
+    payload.order_bits=new Uint8Array(bits.length);
+    for(let i=0;i<bits.length;i++)payload.order_bits[i]=bits.charCodeAt(i);
+  }
   return payload;
 }
 
 export function autoRange(m, mode = 'auto') {
   const h = m.histogram;
   if (m.normalized) return [0,1];
-  if (isCategory(m.key)) return [0,m.key==='status'?10:1];
+  if (isCategory(m.key)) return [0,categories.get(m.key)];
   if (!h.n) return [0,1];
   if (mode==='auto' && (m.key==='phasor_g'||m.key==='phasor_s')) return [-1,1];
   let lo=h.p01, hi=h.p99;
@@ -77,16 +83,23 @@ export function applyStyle(m, style, palettes) {
   const bitmap=document.createElement('canvas');
   bitmap.width=w; bitmap.height=h;
   const c=bitmap.getContext('2d'), pixels=c.createImageData(w,h);
-  let below=0, above=0;
+  let below=0, above=0, omitted=0;
   for(let i=0;i<m.data.length;i++) {
     const v=m.data[i], k=i*4;
-    if(!Number.isFinite(v)) continue;
+    if(!Number.isFinite(v)) {
+      // A valid lower-order fit has no term here. Cream denotes absence
+      // in this view only; failed fits retain the checkerboard underneath.
+      if(m.order_bits&&(m.order_bits[i]&3)){
+        pixels.data.set([255,242,212,255],k);omitted++;
+      }
+      continue;
+    }
     if(v<lo) below++; if(v>hi) above++;
     const color=m.lut[colorIndex(v,lo,hi)];
     pixels.data[k]=color[0]; pixels.data[k+1]=color[1];
     pixels.data[k+2]=color[2]; pixels.data[k+3]=255;
   }
-  c.putImageData(pixels,0,0); m.bitmap=bitmap; m.clipped=below+above;
+  c.putImageData(pixels,0,0); m.bitmap=bitmap; m.clipped=below+above; m.omitted=omitted;
 }
 
 function tickIndices(start, n, plotPixels, target) {
@@ -256,7 +269,7 @@ export function traceDisplay(trace, active, width, view={}) {
       }
       if(group.size&&mu!==null){
         group.mu+=mu;
-        parts.forEach((part,p)=>group.parts[p]+=part);
+        parts.forEach((part,p)=>{if(part!=null)group.parts[p]+=part;});
       }
       group.stop=stop;group.y+=y;group.zeros+=Number(y===0);group.size++;
     }
@@ -265,34 +278,77 @@ export function traceDisplay(trace, active, width, view={}) {
     g.x=(g.i+g.stop-1)/2;g.y/=g.size;
     if(g.mu!==null){
       g.mu/=g.size;
-      g.parts=g.parts.map(v=>v/g.size);
+      g.parts=g.parts.map(v=>v==null?null:v/g.size);
       g.residual=g.y-g.mu;
     }
   }
   return {groups,bins,from,to,block,unit,native};
 }
 
+// B is per native time channel over the selected spatial support, whereas
+// the editor always stores the rate per native channel PER PIXEL. Never
+// multiply by the display-averaging block, or by a nominal ROI diameter.
+const baseColor='#008477';
+function backgroundRate(trace,pixels) {
+  if(trace.total===0||!(pixels>0))return null;
+  if(trace.values.valid)return trace.values.background;
+  // A bad fit has no estimated rate. An explicit constraint remains editable.
+  return trace.settings.background==null?null:trace.settings.background*pixels;
+}
+
+// Draw the two small vertical drag targets outside the data rectangle.
+function traceHandle(c,x,y,text,color,enabled,active) {
+  c.save();
+  c.beginPath();c.roundRect(x,y-8,36,16,5);
+  c.fillStyle=active?color:'#fff';c.fill();
+  c.lineWidth=1;c.strokeStyle=active?color:color+'7f';c.stroke();
+  c.font='bold 11px '+fonts;
+  const fg=active?'#fff':color;
+  txt(c,text,x+(enabled?11:18),y+.3,'center',fg);
+  if(enabled){
+    for(const s of [-1,1]){
+      line(c,x+24,y+2*s,x+27.5,y+5*s,fg,1.4);
+      line(c,x+27.5,y+5*s,x+31,y+2*s,fg,1.4);
+    }
+  }
+  c.restore();
+}
+
 export function drawTrace(canvas,state,dragWindow=null,view={}) {
   const {c,w,h}=canvas2d(canvas);
   const trace=state.trace;
   if(!trace||w<180||h<80)return null;
-  const {dt,n}=state.ws, cfg=trace.settings, logarithmic=(view.scale||state.yscale)==='log';
-  const l=w>800?61:46,r=w-18, top=12,bottom=h-21;
+  const {dt,n}=state.ws,logarithmic=(view.scale||state.yscale)==='log';
+  const cfg=trace.settings;
+  const editable=state.traceSource!=='map'&&trace.source!=='map'&&!state.job;
+  const l=w>800?61:54,r=w-45,top=11,bottom=h-21;
   const series=traceDisplay(trace,state.ws.meta?.active_bins,r-l,view);
   const {groups,bins,from,to,block,unit}=series;
   const domain=to-from,duration=domain*dt,scale=(r-l)/domain;
   const xf=i=>l+(i-from)*scale;
-  const dense=block>1, band=logarithmic||dense;
-  const split=Math.floor(top+(bottom-top)*.68)-(band?10:0);
-  const rt=split+(band?26:7), residualY=(bottom+rt)/2;
+  const dense=block>1,band=logarithmic||dense;
+  // A separate strip for exact zero observations keeps log(0) off the
+  // continuous axis. The residual zero line resizes the two plots only.
+  const gap=band?(h<130?19:26):9,room=bottom-top-gap;
+  const minSplit=top+Math.min(42,room*.48);
+  const maxSplit=bottom-gap-Math.min(28,room*.30);
+  const split=clamp(Math.round(top+room*(view.splitRatio??state.traceSplit??.69)),minSplit,maxSplit);
+  const rt=split+gap,residualY=(bottom+rt)/2,zeroY=logarithmic?split+gap/2:split;
   const fitGroups=groups.filter(g=>g.role==='fit');
-  const peak=Math.max(maxFinite(groups.map(g=>g.y)),maxFinite(groups.map(g=>g.mu)),
-    maxFinite(groups.map(g=>g.bg)),1.e-9);
+  const pixels=trace.background_check.pixels;
+  const b=backgroundRate(trace,pixels),full=b==null?null:b*unit;
+  const peak=Math.max(maxFinite(groups.map(g=>g.y)),maxFinite(groups.map(g=>g.mu)),full||0,1.e-9);
   const maximum=logarithmic?Math.ceil(Math.log10(Math.max(1,peak))*2)/2+.15:niceTop((peak<1.e-8?1:peak)*1.06);
-  // No forced 0.1-count plateau. The log domain adapts to the observed
-  // background level. Values below the viewport are clipped, never clamped.
-  const b=trace.values.background;
-  const minimum=logarithmic?(b>0?clamp(Math.floor(Math.log10(.75*b)),-7,-1):-2):0;
+  // Include every positive model prediction and all short-group points.
+  // Do not extend, clamp, floor or flatten an exponential on the log axis.
+  let least=full>0?Math.max(.02,full*.2):.02;
+  if(logarithmic){
+    if(full>0)least=Math.min(least,full);
+    for(const g of groups){
+      for(const v of [g.y,g.mu,g.bg])if(v>0&&v<least)least=v;
+    }
+  }
+  const minimum=logarithmic?Math.floor(Math.log10(least)-.1):0;
   const yf=v=>split-((logarithmic?Math.log10(v):v)-minimum)/(maximum-minimum)*(split-top);
   const [t1,t2]=dragWindow||[cfg.start,cfg.stop];
   const left=xf(t1),right=xf(t2);
@@ -309,44 +365,51 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   const yticks=[];
   if(logarithmic){
     const step=Math.max(1,Math.ceil((maximum-minimum)/tickSpace));
-    for(let k=Math.floor(maximum);k>=minimum;k-=step)yticks.push(10**k);
+    for(let k=Math.floor(maximum);k>=minimum;k-=step)if(10**k>0)yticks.push(10**k);
   }else{
     const ticks=clamp(tickSpace,1,4);
     for(let k=0;k<=ticks;k++)yticks.push(maximum*k/ticks);
   }
+  function yLabel(text,y){
+    c.textAlign='right';c.fillStyle=muted;c.fillText(text,l-7,y,l-8);
+  }
   for(const v of yticks){
     const y=yf(v);line(c,l,y,r,y,grid);
-    txt(c,v&&v<.001?v.toExponential(0):num(v,3),l-7,y,'right');
+    yLabel(v&&v<.001?v.toExponential(0):num(v,3),y);
   }
-  const nticks=clamp(Math.floor((r-l)/80),3,16);
+  const nticks=clamp(Math.floor((r-l)/80),2,16);
   const rawStep=duration/nticks,order=10**Math.floor(Math.log10(rawStep));
   const stride=[1,2,2.5,4,5,8,10].find(v=>v>=rawStep/order)*order;
   const tickStart=Math.ceil(from*dt/stride-1e-9);
+  let lastLabel=-Infinity;
   for(let j=tickStart;j<=tickStart+nticks+1;j++){
     const x=xf(j*stride/dt);if(x>r+.01)break;
     line(c,x,top,x,bottom,grid);
-    if(x<r-27)txt(c,num(j*stride,7),x,bottom+13,'center');
+    const label=num(j*stride,7),half=c.measureText(label).width/2;
+    const cx=Math.min(x,w-23-half);
+    if(cx-half>lastLabel+5){
+      txt(c,label,cx,bottom+13,'center');
+      lastLabel=cx+half;
+    }
   }
-  txt(c,'ns',r,bottom+13,'right');
+  txt(c,'ns',w-5,bottom+13,'right');
   line(c,l,split,r,split,axis);line(c,l,top,l,split,axis);
   line(c,l,residualY,r,residualY,axis);txt(c,'Δ',l-9,residualY,'right');
   const tone=role=>role==='fit'?measurement:role==='dark'?'#078777':'#99a8c0';
   if(band){
-    // Exact zero positions in a physically separate strip. Even when
-    // displaying means, its marks come from the unaveraged groups.
-    const zy=split+13;
+    // These marks come from the unaveraged groups, even for a block view.
+    const zy=split+gap/2;
     txt(c,'0 行',l-7,zy,'right','#66788e');
-    c.fillStyle='#f0f3f8';c.fillRect(l,zy-2.5,r-l,5);
-    c.save();c.globalAlpha=.72;
+    c.fillStyle='#f0f3f8';c.fillRect(l,zy-3,r-l,6);
+    c.save();c.globalAlpha=.79;
     for(const v of bins)if(v.y===0){
       const x=xf(v.x);
-      line(c,x,zy-1.8,x,zy+1.8,tone(v.role),clamp(scale*(v.stop-v.i)*.46,.55,2.5));
+      line(c,x,zy-2.4,x,zy+2.4,tone(v.role),clamp(scale*(v.stop-v.i)*.46,.55,2.5));
     }
     c.restore();
   }
   c.save();c.beginPath();c.rect(l-1,top-2,r-l+2,split-top+4);c.clip();
-  // Measured samples are points or horizontal block marks; never connect
-  // two empirical values into an invented interpolated measurement.
+  // Measured samples are points or horizontal block marks, never joined.
   for(const g of groups){
     if(logarithmic&&g.y===0)continue;
     const x=xf(g.x),y=yf(g.y),color=tone(g.role);
@@ -356,18 +419,18 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
     }
     circle(c,x,y,clamp(scale*(g.stop-g.i)*.44,.9,dense?1.85:2.5),color);
   }
-  function seriesLine(id,color,stroke,component=-1,dash=[]){
-    // A partial group has different exposure: draw a stand-alone marker.
-    // One path per section also keeps dash spacing independent of bin width.
+  function seriesLine(color,stroke,component=-1,dash=[]){
+    // Never connect a short terminal group to a full one: those two
+    // expectations are integrated over different exposure times.
     c.save();c.lineWidth=stroke;c.strokeStyle=color;c.setLineDash(dash);
-    let last=null, length=0;
+    let last=null,length=0;
     function flush(){
       if(length>1)c.stroke();
       else if(last)circle(c,last.x,last.y,stroke+.3,color);
       last=null;length=0;
     }
     for(const g of groups){
-      const v=component>=0?g.parts[component]:g[id];
+      const v=component>=0?g.parts[component]:g.mu;
       if(!Number.isFinite(v)||(logarithmic&&v<=0)){flush();continue;}
       const x=xf(g.x),y=yf(v);
       if(last&&last.stop===g.i&&last.u===g.u&&last.role===g.role){
@@ -379,44 +442,86 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
     }
     flush();c.restore();
   }
-  if(trace.components?.length>1)
-    ['#397a91','#8458ba','#399861'].slice(0,cfg.components)
-      .forEach((color,i)=>seriesLine('parts',color,1.15,i,[3,3]));
-  seriesLine('mu',model,2);
-  seriesLine('bg','#008477',1.45,-1,[5,4]);
+  // A drag preview is a constraint, not a new solution. Fade the previous
+  // fit until the point has actually been refitted.
+  const changing=view.previewB!=null||dragWindow;
+  if(changing)c.globalAlpha=.35;
+  const used=trace.values.used_components??trace.components.length;
+  if(used>1)
+    ['#397a91','#8458ba','#ae7285'].slice(0,used)
+      .forEach((color,i)=>seriesLine(color,1.15,i,[3,3]));
+  seriesLine(model,2);
   c.restore();
 
+  // B is a rate. The movable horizontal guide is always for one complete
+  // displayed unit; isolated circles show any shorter actual exposures.
+  const startX=clamp(xf(a),l,r),endX=clamp(xf(z),l,r);
+  let baseline=null;
+  if(full!=null&&Number.isFinite(full)&&startX<endX){
+    const value=view.previewB??full;
+    const y=value===0?zeroY:yf(value);
+    baseline={y,value,perPixel:value/unit/pixels,pixels,startX,endX};
+    const guide=(x,x2,alpha)=>{
+      if(x2<=x)return;
+      c.globalAlpha=alpha;
+      line(c,x,y,x2,y,baseColor,view.previewB==null?1.5:2);
+    };
+    c.save();c.setLineDash([5,4]);
+    guide(startX,endX,.44);
+    guide(Math.max(left,l),Math.min(right,r),1);
+    if(cfg.background_start!=null&&!changing)
+      guide(Math.max(l,xf(cfg.background_start)),Math.min(r,xf(cfg.background_stop)),1);
+    c.restore();
+    traceHandle(c,r+5,y,value===0?'B=0':'B',baseColor,editable,view.previewB!=null);
+  }
   let range=0;
   for(const g of fitGroups)if(Number.isFinite(g.residual))range=Math.max(range,Math.abs(g.residual));
   const rf=v=>residualY-v/(range||1)*(bottom-rt)*.44;
   // Stems encode measured residuals without implying between-bin data.
-  c.save();c.globalAlpha=dense?.94:.72;
+  c.save();c.globalAlpha=changing ? .28 : dense ? .94 : .72;
   for(const g of fitGroups)if(Number.isFinite(g.residual)){
     const x=xf(g.x),y=rf(g.residual);
     const sw=clamp((g.stop-g.i)*scale*.53,.6,dense?4:2);
     line(c,x,residualY,x,y,g.residual<0?'#9873b8':residual,sw);
   }
   c.restore();
-  if(bottom-rt>29&&range>0){
-    txt(c,num(range,2),l-9,rt,'right');txt(c,'−'+num(range,2),l-9,bottom,'right');
+  if(bottom-rt>34&&range>0){
+    yLabel(num(range,2),rt);yLabel('−'+num(range,2),bottom);
   }
+  traceHandle(c,r+5,residualY,'Δ','#697d9d',true,view.splitRatio!=null);
   for(const x of [left,right]) {
     if(x<l||x>r)continue;
     c.save();c.globalAlpha=dragWindow?1:.72;line(c,x,top,x,bottom,'#ffffff',3.5);
     line(c,x,top,x,bottom,'#5266c9',dragWindow?2.8:1.6);c.restore();
-    if(state.traceSource==='map'||view.expanded)continue;
-    c.fillStyle='#5369db';c.beginPath();c.moveTo(x-4,top-5);
-    c.lineTo(x+4,top-5);c.lineTo(x+4,top);c.lineTo(x,top+4);c.lineTo(x-4,top);
-    c.closePath();c.fill();
+    if(!editable)continue;
+    c.fillStyle='#5369db';
+    for(const [y,d] of [[top,1],[bottom,-1]]){
+      c.beginPath();c.moveTo(x-4.5,y-d*5);c.lineTo(x+4.5,y-d*5);
+      c.lineTo(x+4.5,y);c.lineTo(x,y+4*d);c.lineTo(x-4.5,y);
+      c.closePath();c.fill();
+    }
   }
-  return {l,r,top,bottom,left,right,minimum,maximum,split,...series};
+  if(!changing&&unit>1){
+    for(const g of groups)if(g.u!==unit){
+      if(g.mu>0)circle(c,xf(g.x),yf(g.mu),2.3,model);
+      if(g.bg>0){
+        c.beginPath();c.arc(xf(g.x),yf(g.bg),3.2,0,2*Math.PI);
+        c.strokeStyle=baseColor;c.lineWidth=1.25;c.stroke();
+      }
+    }
+  }
+  return {l,r,top,bottom,left,right,minimum,maximum,split,room,minSplit,maxSplit,
+    residualY,baseline,logarithmic,editable,...series};
 }
 
 export function drawHistogram(canvas,m,hist=null) {
   const {c,w,h}=canvas2d(canvas);
   if(!m||w<130||h<70)return null;
   hist=hist||m.histogram;
-  if(!hist.n){txt(c,'当前范围没有有效像素',w/2,h/2,'center');return null;}
+  if(!hist.n){
+    txt(c,m.omitted&&!m.histogram.n?'此分量未被选中，见实际阶数图':'当前范围没有有效像素',w/2,h/2,'center');
+    return null;
+  }
   const {counts,edges}=hist, values=hist.values||counts;
   const peak=hist.ymax||niceTop(maxFinite(values));
   const l=45,r=w-23,top=14,bottom=h-24, unit=(r-l)/counts.length;

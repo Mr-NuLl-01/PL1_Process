@@ -88,6 +88,9 @@ def write_point_table(path, trace):
         out.writerow(["background_per_full_group", check["per_full_group"], "counts/group", "full width only"])
         out.writerow(["zero_bins", check["zero_bins"], "bins", "native zero-count bins inside gate"])
         out.writerow(["zero_groups", check["zero_groups"], "groups", "zero-count groups inside gate"])
+        out.writerow(["end_expected", check["end_expected"], "counts/bin", "last native bin: signal plus B"])
+        out.writerow(["end_signal", check["end_signal"], "counts/bin", "last native bin above B"])
+        out.writerow(["end_signal_fraction", check["end_signal_fraction"], "", "end_signal / end_expected"])
         for name in ("late", "reference"):
             if check[name] is not None:
                 for key, val in check[name].items():
@@ -123,8 +126,9 @@ def mapped_file(analysis, destination, key, values, view=None):
     meta = analysis.metric(key)
     normalized = bool(view.get("normalized", False))
     if not normalized and not key.startswith("delta__"):
-        bounds = {"status": (0, max(fit.STATUS)), "valid": (0, 1),
-                  "phasor_g": (-1, 1), "phasor_s": (-1, 1)}.get(key)
+        codes = fit.categories(key)
+        bounds = (min(codes), max(codes)) if codes else {
+            "phasor_g": (-1, 1), "phasor_s": (-1, 1)}.get(key)
         if bounds:
             view = {"vmin": bounds[0], "vmax": bounds[1], **view}
     return exports.export_array(
@@ -133,8 +137,7 @@ def mapped_file(analysis, destination, key, values, view=None):
         label=meta["title"],
         cmap=view.get("cmap", meta["palette"]), vmin=view.get("vmin"), vmax=view.get("vmax"),
         pixel_size_um=analysis.dataset.metadata.get("pixel_size_um"),
-        categories=({"status": fit.STATUS, "valid": {0: "invalid", 1: "valid"}}.get(key)
-                    if not normalized else None),
+        categories=fit.categories(key) if not normalized else None,
     )
 
 
@@ -150,12 +153,14 @@ def _record(analysis, run, arrays, display):
         "axis": "rows Y from top, columns X from left, zero-based. Gate [start,stop) in native bins.",
         "source": {k: meta.get(k) for k in (
             "synthetic", "file_version", "channel_ids", "series", "series_count",
-            "bin_ns", "tac_ns", "active_bins", "pixel_size_um", "bounds_um", "warnings", "acquisition")},
+            "bin_ns", "tac_ns", "active_bins", "occupied_span", "pixel_size_um",
+            "bounds_um", "warnings", "acquisition")},
         "arrays": {k: analysis.metric(k) for k in arrays},
         "display_png_only": display, "status_codes": fit.STATUS,
         "readme": ("TIFF=float32, CSV=unscaled numeric matrix; raw intensity includes all bins. "
                    "Invalid lifetime is NaN, not zero. PNG may be normalized or clipped for viewing. "
-                   "Experimental maps use the original full gate without IRF/background correction."),
+                   "Quick G and S use the original full gate, record period, harmonic 1, t0=0, "
+                   "bin centres, no IRF or background correction; separate from the phasor dialog."),
     }
     if run is not None:
         codes, counts = np.unique(run.result.maps["status"], return_counts=True)
@@ -164,6 +169,15 @@ def _record(analysis, run, arrays, display):
             "note": run.result.note, "elapsed_seconds": run.seconds,
             "status_counts": dict(zip(codes.tolist(), counts.tolist())),
             "model": "tail-only sum A_i exp(-t/tau_i) + B; Poisson counts; no IRF reconvolution",
+            "selection": ("strict: fixed requested order. bic: compare valid orders 1..K, "
+                          "same counts, gate, rebin, dark constraint and spatial support. "
+                          "D + p*log(N); N = decay groups plus one disjoint reference total if used. "
+                          "used_components=0 means invalid; absent terms are NaN. "
+                          "requested_status is the originally requested highest order. "
+                          "bic_gap is the difference between the two best valid criteria."),
+            "occupied_stop_policy": ("parameters.occupied_stop=true = explicitly accepted a provisional all-channel zero-tail "
+                              "suggestion for this channel's fit stop only, not a SET, "
+                              "an acquisition mask, a phasor gate or a change to raw data."),
             "gate_policy": ("Manual: start is shared. Automatic: start is nominal only; "
                             "gate_start and peak_bin maps store actual native bins. "
                             "A missing gate means no fit. Stop is exclusive. "
@@ -178,6 +192,9 @@ def _record(analysis, run, arrays, display):
             "tau_amp": "sum(A_i*tau_i)/sum(A_i)",
             "tau_int": "sum(A_i*tau_i^2)/sum(A_i*tau_i)",
         }
+        if "used_components" in run.result.maps:
+            record["fit"]["order_counts"] = np.bincount(
+                run.result.maps["used_components"].ravel(), minlength=4).tolist()
     return record
 
 

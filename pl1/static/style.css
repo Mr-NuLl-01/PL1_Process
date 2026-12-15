@@ -204,8 +204,8 @@ footer {display:flex;align-items:center;gap:18px;border-top:1px solid var(--edge
 .online i {width:7px;height:7px;border-radius:50%;background:#12a27d}
 footer .text-btn {font-size:11px;color:var(--muted)}
 #tooltip {position:fixed;max-width:360px;padding:6px 10px;background:#202947ed;color:white;
-  border-radius:7px;font:11.5px/1.6 var(--mono);white-space:pre;pointer-events:none;z-index:20}
-#toast {position:fixed;left:50%;transform:translateX(-50%);bottom:52px;
+  border-radius:7px;font:11.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;pointer-events:none;z-index:20}
+#toast {position:fixed;left:50%;transform:translateX(-50%);top:8px;pointer-events:none;
   background:#202947;color:white;font-size:13px;font-weight:500;max-width:80vw;
   padding:12px 20px;border-radius:9px;box-shadow:0 6px 20px #14254d1c;z-index:21}
 #toast.error {background:#90392d}
@@ -376,6 +376,24 @@ dialog:has(.figure-editor){width:min(950px,calc(100vw - 48px))}
 dialog:has(#ffs-panel){width:min(865px,calc(100vw - 48px))}
 #ffs-chart{width:min(100%,685px);margin-inline:auto}
 
+/* A compact decision strip: distinguish the requested and selected orders. */
+#order-options {margin-top:6px}
+#model-choice {font-size:12px;color:var(--accent-ink);height:calc(var(--field-h) - 4px)}
+#edge-hint {display:flex;align-items:center;justify-content:space-between;gap:3px;
+  padding:3px 4px 3px 8px;margin-top:4px;border-radius:7px;background:#fff6e8;
+  font-size:11px;color:#89521f;line-height:1.35}
+#edge-use {background:white;border:1px solid #f1d9bb;color:#81480d;
+  border-radius:5px;font-size:11px;padding:3px 5px}
+#edge-use:hover {background:#ffead0}
+.trace-info .chosen-order {border-radius:5px;padding:2px 6px;line-height:1.35;
+  font-size:11px;font-weight:600;background:var(--wash);color:var(--accent-ink)}
+.trial-row {display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0 7px}
+.trial-row a.button {display:inline-flex;align-items:center;text-decoration:none}
+.trial-row a.button:focus-visible {outline:2px solid #7686fe;outline-offset:2px}
+#d-body #order-table .winner td {background:#e9f7f4;color:#006a5b;font-weight:600}
+#d-body .remember-type {margin:10px 0 7px}
+@media(max-width:1210px){.trace-info .chosen-order {padding-inline:4px}.trace-info .minor {display:none}}
+@media(max-width:1060px){.trace-info .fit-tau {font-size:13px}#details{gap:7px;font-size:11px}}
 /* Quantitative decay inspection, without changing the fit or export. */
 #gate-mode {margin-bottom:7px}
 .bg-tip {font-size:11.5px;line-height:1.5;color:var(--muted);margin-top:5px}
@@ -403,3 +421,66 @@ dialog.wide:has(#trace-detail) {width:min(1260px,96vw);max-height:96vh}
 @media(max-width:1310px){.decay .legend {display:none}.trace-info {gap:9px}}
 @media(max-width:1130px){.trace-info .minor {display:none}}
 @media(max-width:860px){.inspect-controls {grid-template-columns:1fr 1fr 1fr}}
+
+/* Trace edits: reserve room for actual controls before optional annotations. */
+.decay {container-type:inline-size}
+.trace-actions {display:flex;align-items:center;gap:3px;flex:none}
+.trace-actions .text-btn {min-height:25px;padding:3px 6px;font-size:11.5px;color:#435585;background:#f1f4fa}
+.trace-actions .trace-auto {color:#006b5f;background:#e4f6f1}
+.inspect-top {min-height:26px;gap:8px;flex-wrap:wrap}
+.inspect-top .trace-actions {margin-right:auto}
+#trace:focus-visible,#trace-detail:focus-visible {outline:1.5px solid #8ea1da;outline-offset:1px;border-radius:5px}
+#trace-probe {overflow-wrap:anywhere}
+#tooltip.trace-tip {max-width:min(480px,calc(100vw - 20px));white-space:pre-wrap;overflow-wrap:anywhere}
+@container (max-width:745px) {
+  .decay .panel-head {gap:7px;padding-inline:11px}
+  .decay #trace-desc {display:none}
+}
+@container (max-width:617px) {
+  .decay .legend {display:none}
+}
+@container (max-width:510px) {
+  .decay .panel-head {gap:4px;padding-inline:8px}
+  .decay .seg.tiny button {padding-inline:5px}
+  .decay #trace-density {display:none}
+  .decay #trace-expand::after {content:attr(data-compact)}
+}
+
+/* Phasor studio v2.2: keep data provenance and timing visible while gating. */
+#ph-studio #ph-settings {padding:0;overflow:visible}
+#ph-studio .ph-path {display:flex;gap:14px;align-items:center;justify-content:space-between;
+  background:#f0f5ff;border-radius:8px;color:#405276;font-size:12.5px;padding:7px 11px;margin-bottom:10px}
+#ph-studio .ph-path b {color:#243d7c}
+#ph-studio .ph-fields.ph-tiff {grid-template-columns:1fr 1fr .58fr auto}
+#ph-studio .ph-fields.ph-trace {grid-template-columns:1.12fr 1.16fr .6fr 1.4fr .94fr .94fr .84fr .84fr auto}
+#ph-studio .ph-fields input[type=number]::-webkit-inner-spin-button {display:none}
+#ph-studio .ph-bar.ph-presets {gap:5px;flex-wrap:wrap;margin:8px 0 4px;font-size:12px;color:var(--second)}
+#ph-studio #ph-device {width:94px;height:28px;font-size:12px}
+#ph-studio #ph-source {margin:0 3px}
+#ph-studio #ph-save,#ph-studio #ph-setup {color:var(--accent-ink);font-weight:600}
+#ph-studio #ph-reference {padding:9px 12px;color:var(--second);font-size:12px;
+  background:#f2f6fa;border-radius:8px;margin:8px 0}
+#ph-studio #ph-reference .ph-bar {flex-wrap:wrap}
+#ph-studio #ph-ref-controls {grid-template-columns:1fr 1fr 1fr 2.4fr;margin:6px 0}
+#ph-studio #ph-reference .ph-check {display:flex;align-items:center;gap:6px;min-height:32px}
+#ph-studio #ph-reference input[type=checkbox] {width:15px;height:15px;margin:0;accent-color:var(--accent)}
+#ph-studio #ph-cal-note {margin-top:6px}
+#ph-studio .ph-bar.ph-top {min-height:26px;flex-wrap:wrap}
+#ph-studio #ph-stat {color:#536c89}
+#ph-studio #ph-coverage {font-size:12px;padding:5px 10px;margin:0 0 6px;color:#485c76;
+  background:#f3f6fa;border-radius:6px}
+#ph-studio #ph-coverage.ph-warn {background:#fff5e1;color:#864a12}
+#ph-studio .ph-bar.ph-toolbar {gap:6px}
+#ph-studio .ph-toolbar .button {padding-inline:9px}
+#ph-studio .ph-toolbar .button[aria-pressed=true] {color:var(--accent-ink);background:var(--wash)}
+@media(max-width:1070px){
+  #ph-studio .ph-fields.ph-trace {grid-template-columns:repeat(5,minmax(0,1fr))}
+  #ph-studio #ph-ref-controls {grid-template-columns:1fr 1fr}
+}
+@media(max-height:820px){
+  #ph-studio .ph-path {margin-bottom:6px;padding:4px 9px}
+  #ph-studio .ph-bar.ph-presets {margin:4px 0 1px}
+  #ph-studio .ph-bar.ph-top {min-height:20px}
+  #ph-studio .ph-bar.ph-toolbar {gap:5px}
+}
+#ph-studio #ph-coverage.ph-background-warning {border-left:4px solid #c25414;color:#932e0d;background:#fff0e7;font-weight:600}

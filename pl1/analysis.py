@@ -25,9 +25,11 @@ class Settings:
     fit: fit.FitConfig
     radius: int = 0
     gate_mode: str = "manual"
+    occupied_stop: bool = False
 
     def dump(self):
-        return {**asdict(self.fit), "radius": self.radius, "gate_mode": self.gate_mode}
+        return {**asdict(self.fit), "radius": self.radius, "gate_mode": self.gate_mode,
+                "occupied_stop": self.occupied_stop}
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,14 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
     if not (active[0] <= start < active[1] and active[0] < stop <= active[1]):
         raise ValueError(f"拟合区间须在有效采集区 [{active[0]}, {active[1]}) 内；区间外填充道不是实测零计数")
     components = _int(params.get("components", 1), 1, 3, "指数项数")
+    choice = params.get("model_choice", "strict")
+    if choice not in ("strict", "bic"):
+        raise ValueError("指数阶数策略须为 strict 或 bic")
+    occupied_stop = params.get("occupied_stop", False)
+    span = dataset.metadata.get("occupied_span")
+    if not isinstance(occupied_stop, bool) or (
+            occupied_stop and (not span or span[1] >= length or stop != span[1])):
+        raise ValueError("全零边建议仅对当前数据的建议终点有效，请确认实际 T₂。")
     rebin = _int(params.get("rebin", 1), 1, length, "时间合并")
     iters = _int(params.get("max_iter", 80), 2, 800, "最大迭代次数")
     backend = params.get("backend", "auto")
@@ -78,7 +88,7 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
         raise ValueError("计算后端应为 auto、cpu 或 cuda")
     # Not enough observations for the fit and at least one residual degree of freedom.
     fixed = _real(params.get("background"), "固定背景", optional=True)
-    minimum = 2 * components + int(fixed is None) + 1
+    minimum = 2 * (1 if choice == "bic" else components) + int(fixed is None) + 1
     if mode == "manual" and (stop <= start or math.ceil((stop - start) / rebin) < minimum):
         raise ValueError(f"拟合窗口过窄，至少需要 {minimum} 个合并后的时间点。请扩大区间或提高 Res。")
     tau_min = _real(params.get("tau_min_ns"), "τ 下界", optional=True)
@@ -90,10 +100,10 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
         min_counts=_real(params.get("min_counts", 50), "最低光子数"),
         backend=backend, tau_min_ns=tau_min, tau_max_ns=tau_max, max_iter=iters,
         background=fixed, background_start=params.get("background_start"),
-        background_stop=params.get("background_stop"),
+        background_stop=params.get("background_stop"), model_choice=choice,
     )
     fit.validate_background(cfg, length, active, check_overlap=mode == "manual")
-    return Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode)
+    return Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode, occupied_stop)
 
 
 def resolution_options(n: int):
@@ -206,15 +216,21 @@ _METRICS = {
     "background": ("常数背景", "Constant background", "counts/bin", "cividis"),
     "quality": ("约化偏差", "Deviance / dof", "", "cividis"),
     "bic": ("BIC", "Bayesian information criterion", "", "cividis"),
+    "used_components": ("实际指数阶数", "Selected order (0 = invalid)", "order", "turbo"),
+    "requested_status": ("最高阶原始状态", "Requested order status", "code", "turbo"),
+    "max_relative_se": ("最大相对标准误", "Maximum lifetime SE / lifetime", "", "magma"),
+    "bic_gap": ("前两名 BIC 差值", "BIC gap: next minus best", "", "cividis"),
     "valid": ("有效像素", "Validity mask", "0 / 1", "grayscale"),
     "status": ("状态码", "Fit status", "code", "turbo"),
     "preview_ns": ("文件预览值", "File preview (not refitted)", "ns", "inferno"),
     "mean_arrival": ("平均到达时间", "Mean arrival time", "ns", "magma"),
     "arrival_std": ("时间分布标准差", "Arrival time spread", "ns", "magma"),
-    "phasor_g": ("相量 G", "Phasor G", "", "balance"),
-    "phasor_s": ("相量 S", "Phasor S", "", "balance"),
+    "phasor_g": ("快捷 G · 记录周期 t₀=0", "Uncalibrated G (record period, t0=0)", "", "balance"),
+    "phasor_s": ("快捷 S · 记录周期 t₀=0", "Uncalibrated S (record period, t0=0)", "", "balance"),
 }
 for _i in range(1, 4):
+    _METRICS[f"bic_{_i}"] = (f"候选 {_i} 阶 BIC", f"BIC order {_i}", "", "cividis")
+    _METRICS[f"status_{_i}"] = (f"候选 {_i} 阶状态", f"Status order {_i}", "code", "turbo")
     _METRICS[f"tau_{_i}"] = (f"分量寿命 τ{_i}", f"Lifetime {_i}", "ns", "inferno")
     _METRICS[f"amp_{_i}"] = (f"分量振幅 A{_i}", f"Amplitude {_i}", "counts/bin", "viridis")
     _METRICS[f"tau_se_{_i}"] = (f"τ{_i} 标准误", f"Lifetime {_i} SE", "ns", "cividis")
@@ -239,8 +255,10 @@ def _fractions(values, n):
     tau = np.array([values[f"tau_{j}"] for j in range(1, n+1)], dtype=float)
     f = a * tau
     with np.errstate(invalid="ignore", divide="ignore"):
-        f /= f.sum(axis=0)
-        a /= a.sum(axis=0)
+        # Model selection leaves missing terms NaN. They do not contribute
+        # to the denominator, and their own fractions must stay missing.
+        f /= np.nansum(f, axis=0)
+        a /= np.nansum(a, axis=0)
     out = {}
     for i in range(n):
         out[f"alpha_{i+1}"] = a[i]
@@ -271,7 +289,14 @@ def _background_check(raw, native_model, bounds, cfg, result):
     late = region(first, cfg.stop) if n else None
     reference = (region(cfg.background_start, cfg.background_stop, True)
                  if cfg.background_width else None)
+    # A visibly sloped signal is not the same as a sloped baseline. Report
+    # the exact remaining contribution at the last native bin; don't roll
+    # a partial group into an apparent change in the background level.
+    end = float(native_model[cfg.stop-1]) if b is not None and n else None
+    signal = None if end is None else max(0., end-b)
     return dict(mode=cfg.background_mode, units="counts/native bin over selected support",
+                end_expected=end, end_signal=signal,
+                end_signal_fraction=(signal/end if end else None),
                 pixels=pixels, per_pixel=None if b is None else b / pixels,
                 per_full_group=None if b is None else b * cfg.rebin,
                 zero_groups=int(np.count_nonzero(result.observed == 0)),
@@ -308,7 +333,8 @@ class Analysis:
         self.defaults = dict(start=start, stop=active[1], components=1, min_counts=50,
                              rebin=self.preferred_rebin, radius=0, backend="auto",
                              background=None, background_start=None, background_stop=None,
-                             tau_min_ns=None, tau_max_ns=None, max_iter=80)
+                             tau_min_ns=None, tau_max_ns=None, max_iter=80,
+                             model_choice="strict", occupied_stop=False)
 
     def describe(self):
         return _safe(dict(

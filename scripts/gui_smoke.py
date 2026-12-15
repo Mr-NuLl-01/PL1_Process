@@ -11,6 +11,7 @@ import csv
 import io
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -272,7 +273,13 @@ def exercise_v2(page, temp, screens):
     page.click("#exp-phasor")
     page.wait_for_selector("#ph-stage",state="visible")
     assert "5,120" in page.inner_text("#ph-count")
+    assert "未校正" in page.inner_text("#ph-info")
+    assert np.isclose(float(page.input_value("#ph-period")) * float(page.input_value("#ph-frequency")),1000.)
     page.click("#ph-suggest")
+    gate_summary=page.inner_text("#ph-summary")
+    page.click("#ph-focus")
+    assert page.inner_text("#ph-summary")==gate_summary
+    page.click("#ph-focus")
     screenshot("07-phasor")
     for scope, dims in (("full",(2304,976)), ("density",(1388,1016))):
         page.select_option("#ph-scope",scope)
@@ -290,6 +297,10 @@ def exercise_v2(page, temp, screens):
                 root = ET.parse(asset).getroot()
                 record = json.loads(root.find("{*}metadata").text)
                 assert record["scope"]==scope and all(record["gates"])
+                assert record["config"]["measured"] and not record["config"]["irf_corrected"]
+                assert record["display"]["shown"]==record["display"]["valid"]==5120
+                if record["config"]["period_source"]=="provisional":
+                    assert "UNCONFIRMED" in "".join(root.itertext())
                 assert len(root.findall(".//{*}circle"))>=3
                 assert (root.find(".//*[@id='ph-spatial']") is None)==(scope=="density")
                 assert (root.find(".//*[@id='ph-window']") is None)==(scope=="density")
@@ -298,6 +309,40 @@ def exercise_v2(page, temp, screens):
         page.click("#ph-csv")
     path=temp/d.value.suggested_filename;d.value.save_as(path)
     assert len(path.read_text(encoding="utf-8-sig").splitlines())>=5121
+    # This is a synthetic numerical reference, not a physical instrument.
+    # Never touch the user's saved periods in the smoke script.
+    page.fill("#ph-period","32")
+    assert page.input_value("#ph-frequency")=="31.25"
+    with page.expect_response("**/api/phasor") as resp:
+        page.click("#ph-run")
+    cfg=resp.value.json()["config"]
+    assert cfg["coverage_status"]=="integer"
+    page.click("#ph-setup")
+    page.click("#ph-hold")
+    page.click("#ph-recall")
+    assert float(page.input_value("#ph-origin"))==0 and page.is_disabled("#ph-peak")
+    page.fill("#ph-ref-tau","0")
+    page.check("#ph-confirm")
+    with page.expect_response("**/api/phasor") as resp:
+        page.click("#ph-run")
+    ratio=resp.value.json()
+    assert ratio["config"]["irf_corrected"] and "g_uncorrected" in ratio
+    page.wait_for_function("() => !document.querySelector('#ph-csv').disabled")
+    with page.expect_download() as d:
+        page.click("#ph-csv")
+    path=temp/d.value.suggested_filename;d.value.save_as(path)
+    with path.open(encoding="utf-8-sig") as file:
+        row=next(csv.DictReader(file))
+    assert row["irf_corrected"]=="1" and row["reference_tau_ns"]=="0"
+    sample=complex(float(row["g_uncorrected"]),float(row["s_uncorrected"]))
+    ref=complex(float(row["reference_g"]),float(row["reference_s"]))
+    np.testing.assert_allclose(complex(float(row["g"]),float(row["s"])),sample/ref,atol=1e-13)
+    page.fill("#ph-stop","250")
+    assert not page.is_checked("#ph-confirm") and page.is_disabled("#ph-csv")
+    page.check("#ph-confirm")
+    page.click("#ph-run")
+    assert "暂存标准" in page.inner_text("#ph-alert")
+    page.click("#ph-discard")
     page.click("#d-close")
 
     page.click("#experiment-menu");page.click("#exp-ffs")
@@ -326,11 +371,18 @@ def exercise_v2(page, temp, screens):
     page.click("#experiment-menu")
     assert not page.is_disabled("#exp-phasor") and page.is_disabled("#exp-moments")
     page.click("#exp-phasor")
-    page.wait_for_selector("#ph-frequency")
-    assert page.is_hidden("#ph-stage") and page.query_selector("#ph-bg") is None
+    page.wait_for_selector("#ph-stage",state="visible")
+    assert page.query_selector("#ph-bg") is None and page.query_selector("#ph-correct") is None
+    default_period=float(page.input_value("#ph-period"))
+    assert np.isclose(default_period*float(page.input_value("#ph-frequency")),1000.)
+    if "暂定" in page.inner_text("#ph-source"):
+        assert default_period==100 and page.input_value("#ph-frequency")=="10"
+    assert "一段弧" in page.inner_text(".ph-path")
+    page.fill("#ph-period","")
     page.click("#ph-run")
     assert "任选" in page.inner_text("#ph-alert")
     page.fill("#ph-frequency","80")
+    assert page.input_value("#ph-period")=="12.5"
     with page.expect_response("**/api/phasor") as resp:
         page.click("#ph-run")
     eq=resp.value.json()
@@ -375,7 +427,7 @@ def exercise_v2(page, temp, screens):
                 assert "not measured" in svg_text and "counts" not in svg_text
                 assert ("Lifetime (ns)" in svg_text) == (scope == "full")
     page.fill("#ph-period","25")
-    assert page.input_value("#ph-frequency")=="" and page.is_disabled("#ph-csv")
+    assert page.input_value("#ph-frequency")=="40" and page.is_disabled("#ph-csv")
     page.fill("#ph-h","2")
     with page.expect_response("**/api/phasor") as resp:
         page.click("#ph-run")
@@ -384,8 +436,10 @@ def exercise_v2(page, temp, screens):
     page.wait_for_function("() => !document.querySelector('#ph-csv').disabled")
     page.click("#d-close")
     page.click("#tiff-phasor")
-    page.wait_for_selector("#ph-period")
-    assert page.is_hidden("#ph-stage")
+    page.wait_for_selector("#ph-stage",state="visible")
+    assert float(page.input_value("#ph-period"))==default_period
+    page.click("#ph-open-raw")
+    page.wait_for_selector("#choose")
     page.click("#d-close")
 
 
@@ -525,11 +579,12 @@ def exercise_v21(page, temp, screens):
     page.click("#d-close")
 
 
-def run(options):
+def run(options, scenario=exercise, label=None):
     command = [str(options.executable.resolve())] if options.executable else [sys.executable, "-m", "pl1"]
     with TemporaryDirectory(prefix="PL1-QA-") as tmp:
         app = subprocess.Popen([*command, "gui", "--no-browser"], cwd=ROOT,
-                               stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                               stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                               env={**os.environ, "XDG_CONFIG_HOME":tmp, "LOCALAPPDATA":tmp})
         try:
             app.stdout.readline()
             url = app.stdout.readline().strip()
@@ -539,19 +594,26 @@ def run(options):
                                              headless=True, args=["--disable-gpu"])
                 errors, outgoing = [], []
                 try:
-                    page = browser.new_page(viewport={"width": 1440, "height": 900})
-                    page.set_default_timeout(8000)
+                    page = browser.new_page(viewport={"width": 1440, "height": 900},
+                                            device_scale_factor=getattr(options, "scale", 1))
+                    page.set_default_timeout(15000)
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     page.on("request", lambda req: outgoing.append(req.url)
                             if not req.url.startswith(("http://127.0.0.1:", "blob:", "data:")) else None)
                     page.goto(url)
                     try:
-                        exercise(page, Path(tmp), options.screenshots)
+                        scenario(page, Path(tmp), options.screenshots)
                     except Exception:
                         print("GUI failure:", page.locator("body").inner_text()[-1100:], "Errors:", errors)
+                        if options.screenshots:
+                            options.screenshots.mkdir(exist_ok=True, parents=True)
+                            page.screenshot(path=options.screenshots/"failed.png")
                         raise
                     assert not errors and not outgoing, (errors, outgoing)
                     assert app.wait(timeout=10) == 0
+                    if label:
+                        print(f"Chromium {browser.version}: {label}: PASS")
+                        return
                     print(f"Chromium {browser.version}: linked maps / point / ROI / gate / channels / "
                           "cancel / reference / TIFF-only mode / calibrated PNG+SVG / distributions / "
                           "map snapshot / measured and lifetime-equivalent phasor CSV+PNG+SVG (full and g-s) / FFS / 1024-bin sparse data / "
@@ -574,4 +636,16 @@ if __name__ == "__main__":
     parser.add_argument("--browser", help="Path to an installed Chrome/Edge/Chromium")
     parser.add_argument("--executable", type=Path, help="Test this PL1 binary instead of Python sources")
     parser.add_argument("--screenshots", type=Path, help="Optional directory for synthetic screenshots")
-    run(parser.parse_args())
+    parser.add_argument("--core-only", action="store_true", help="Skip the two focused interaction checks")
+    opts = parser.parse_args()
+    run(opts)
+    if not opts.core_only:
+        # CI passes the same Windows executable here. Each scenario gets a
+        # fresh process and an isolated preferences directory, no user data.
+        from gui_model_v22 import exercise as model_checks
+        from gui_trace_v22 import exercise as trace_checks
+        for name, check in (("model", model_checks), ("trace", trace_checks)):
+            extra = argparse.Namespace(**vars(opts))
+            if opts.screenshots:
+                extra.screenshots = opts.screenshots/name
+            run(extra, check, "v2.2 " + name + " interaction checks")

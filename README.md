@@ -1,16 +1,20 @@
-# PL1 Process 2.1
+# PL1 Process 2.2
 
 **一套在本机运行的单光子成像与 TRPL 拟合工作台。** 打开 ISS 时间域数据，先看每个像素收到了多少光子，再从衰减曲线估计寿命。光强、寿命、选点、框选区域和直方图同步显示。界面使用中文，数据处理只需 NumPy 和 Pillow；可选 CuPy/CUDA。
 
-[图文快速上手](docs/quickstart.md) · [离线 HTML 手册](docs/manual.html)（点 **Download raw file**，下载后双击打开）
+[图文快速上手](docs/quickstart.md) · [离线 HTML 手册](docs/manual.html)（源码版请先完整解压 ZIP，保留同级 assets 目录）
 
-## 这次变了什么
+[下载 CUDA 源码（main）](https://github.com/Mr-NuLl-01/PL1_Process/archive/refs/heads/main.zip) · [查看 GitHub 发布页](https://github.com/Mr-NuLl-01/PL1_Process/releases) · [怎样安装 CUDA](docs/user-guide.md#cuda)
 
-- **按本点的峰选窗**：默认在所选像素或选区的实测脉冲后开始。想从峰顶那一道开始，选「逐点峰道」。要比较不同位置，还可用共用门。整图保留「自动峰位」与「实际拟合起点」两张图。
-- **背景跟着数据走**：拟合时保留每个零计数道。背景 B 可自动估计，用独立暗窗辅助，或输入已标定值。零道和尾段的实测、预测均值可从曲线下方的数值栏查看。
-- **看清密集的衰减曲线**：高密度时用相同区间概览观测、预测和残差；点击「放大」逐道读取，无需重新拟合。框选边界更清晰，相量图可独立导出 PNG / SVG。
-- **寿命 TIFF 等效相量**：输入真实激发周期或重复频率，把未归一化的 ns 寿命投到单指数半圆，圈选回投，导出 CSV、PNG、SVG。此投影不是从时间道测得的相量。
-- **单张图的 GPU 路径**：点「帮助」看 Windows 源码版如何配置 CUDA。底栏显示实际求解后端；便携版是 CPU 版。
+![PL1 Process 2.2 · 合成双通道样本](docs/assets/workspace-overview.png)
+
+## 2.2：看懂曲线为什么这样拟合
+
+- **第三个寿命为什么没出来？** 双、三指数可选「同窗择优」或「固定阶数」。前者逐点比较同一段计数，后者只拟合指定的阶数。点曲线下方的数值，看每阶的状态、BIC 和最终选择。右图可查看「实际指数阶数」；没有选用的分量与整个像素拟合失败会分开标记。
+- **想试另一条背景线？** 在即时曲线上下拖动绿色 B 线，松开后按该背景重拟合。蓝色竖线调整时间窗，Δ 手柄调整残差区。恒定背景是一条水平线；如果信号还没衰减完，橙色总模型仍会高于它。
+- **末尾成片为零？** 没有已核实采集边界时，软件可提示明显的跨通道全零尾边。用户可试用另一终点，再恢复比较。不会静默裁掉真实零计数。
+- **相量图不必每次填周期。** 初始 100 ns（10 MHz）仅为可改预览；核实后可按设备保存。原始时间道、寿命 TIFF 的理想单指数换算和已用参考校正的相量会分别标明；[为什么会贴着半圆？](docs/Phasor.md)
+- **单张图的 GPU 路径**：帮助里直接下载源码，在有兼容 NVIDIA 驱动的电脑上另装 CUDA 依赖。底栏显示这次实际使用的后端。CPU 便携包不含 CUDA。
 
 ## 工作台的其他功能
 
@@ -52,6 +56,7 @@ python -m pl1 examples -o out/examples
 python -m pl1 inspect out/examples/Mosaic_dual.iss-tdflim --channel 2
 python -m pl1 run out/examples/Helix_mono.iss-tdflim --start 24 --res 256 --components 1 --point 48 36 --backend cpu -o out/helix
 python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --start 31 --components 2 --experimental --backend cpu -o out/mosaic-ch2
+python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --start 31 --components 3 --model-choice bic --backend cpu -o out/order-check
 python -m pl1 convert out/helix/tau_int.tif --tiff-kind lifetime --scale-um 5 --no-axes -o out/lifetime.svg
 python -m pl1 convert out/helix/intensity.tif --tiff-kind intensity --histogram --hist-height density --normalize -o out/intensity_hist.csv
 ```
@@ -60,8 +65,8 @@ python -m pl1 convert out/helix/intensity.tif --tiff-kind intensity --histogram 
 
 ## 文档
 
-- [图文快速上手](docs/quickstart.md)：GitHub 内可直接阅读，附五张合成样本图。
-- [离线 HTML 手册](docs/manual.html)：下载单文件，支持查找、图示放大和打印。
+- [图文快速上手](docs/quickstart.md)：GitHub 内可直接阅读，附合成样本图。
+- [离线 HTML 手册](docs/manual.html)：支持查找、图示放大和打印。便携发行包已内嵌插图，单独复制 HTML 也能读。
 - [详细使用说明](docs/user-guide.md)：界面、操作案例、归一化、参数选择、结果核对、GPU 与常见问题。
 - [开发指南](docs/development.md)：模块边界、Python API、接口、测试、打包与隐私。
 - [格式说明](docs/format.md)：文件成员、通道、时间轴、SET 配对、版本限制、样例真值。

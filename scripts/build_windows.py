@@ -7,6 +7,7 @@ assemble an offline Windows runtime without executing target binaries.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib.metadata as md
 from pathlib import Path
@@ -27,6 +28,10 @@ MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fi
            "distribution", "figures", "phasor", "ffs", "acquisition")
 DOCS = ("user-guide", "development", "format", "fitting", "exports",
         "figures", "Phasor", "ffs", "acquisition", "quickstart")
+DOC_IMAGES = ("synthetic-intensity.png", "synthetic-lifetime.png",
+              "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
+              "synthetic-tiff-equivalent-phasor.png", "workspace-overview.png",
+              "synthetic-model-selection.png", "synthetic-missing-component.png")
 ARCHIVES = {
     "python-3.12.10-embed-amd64.zip": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     "numpy-2.3.5-cp312-cp312-win_amd64.whl": "86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa",
@@ -152,7 +157,24 @@ def embed(archives, folder):
         subprocess.run([str(runtime / "python.exe"), "-B", "-m", "pl1", "doctor"], check=True)
 
 
+def standalone_manual():
+    """Embed the source guide's allowlisted figures, without changing PNG bytes."""
+    docs = ROOT / "docs"
+    html = (docs / "manual.html").read_text(encoding="utf-8")
+    for filename in DOC_IMAGES:
+        url = f'src="assets/{filename}"'
+        if url not in html:
+            raise ValueError(f"Missing illustration in manual: {filename}")
+        png = base64.b64encode((docs / "assets" / filename).read_bytes()).decode("ascii")
+        html = html.replace(url, f'src="data:image/png;base64,{png}"')
+    if 'src="assets/' in html:
+        raise ValueError("Unlisted manual illustration")
+    return html.replace("img-src 'self' file: data:", "img-src data:").replace(
+        "离线阅读 · 请保留 assets 目录", "离线单文件")
+
+
 def add_instructions(folder, executable):
+    from pl1 import __version__
     from pl1.examples import make_examples
 
     (folder / "docs").mkdir()
@@ -160,20 +182,21 @@ def add_instructions(folder, executable):
         shutil.copyfile(ROOT / "docs" / f"{name}.md", folder / "docs" / f"{name}.md")
     shutil.copyfile(ROOT / "README.md", folder / "README.md")
     shutil.copyfile(ROOT / "LICENSE", folder / "LICENSE")
-    shutil.copyfile(ROOT / "docs" / "manual.html", folder / "docs" / "manual.html")
+    (folder / "docs" / "manual.html").write_text(standalone_manual(), encoding="utf-8", newline="\n")
     (folder / "docs" / "assets").mkdir()
-    for filename in ("README.md", "synthetic-intensity.png", "synthetic-lifetime.png",
-                     "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
-                     "synthetic-tiff-equivalent-phasor.png"):
+    for filename in ("README.md", *DOC_IMAGES):
         shutil.copyfile(ROOT / "docs" / "assets" / filename, folder / "docs" / "assets" / filename)
     make_examples(folder / "examples")
     (folder / "START_HERE.txt").write_text(
-        "PL1 Process  |  Windows x64  |  CPU\n\n"
+        f"PL1 Process {__version__}  |  Windows x64  |  CPU\n\n"
         f"1. 将整个 ZIP 解压到本地普通目录，双击 {executable}。不要只拖出单个程序。\n"
         "2. 等待本机工作台打开。没有自动打开时，将终端中的 127.0.0.1 地址完整复制到 Edge。\n"
         "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）或单页数值 TIFF。\n"
         "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
         "5. 结束时点文件 → 退出。使用说明：双击 docs/manual.html（离线）或阅读 docs/user-guide.md。\n\n"
+        "绿色 B 线可在即时曲线拖动。三指数默认同窗择优；只测三阶请选固定三指数。\n"
+        "相量图初次的 100 ns 只供预览，请核实激发周期。\n"
+        "帮助中可直接下载 GitHub 主分支源码；复现旧版请用相应版本的源码。\n\n"
         "程序无需安装 Python 或联网。使用 CUDA 请按说明启动源码版，不要修改便携运行时。\n"
         "CUDA 加速的是当前单张图、所选通道的逐像素拟合，不是多文件处理。\n"
         "需要 NVIDIA CUDA 12 兼容驱动与 64 位 Python 3.12；解压同版本源码包。\n"

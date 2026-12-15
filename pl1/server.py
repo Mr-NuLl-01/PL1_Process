@@ -206,6 +206,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/image": lambda: work.image(body),
             "/api/histogram": lambda: work.histogram(body),
             "/api/phasor": lambda: work.phasor(body),
+            "/api/phasor-defaults": lambda: work.phasor_defaults(body),
             "/api/point": lambda: work.point(body),
             "/api/run": lambda: work.launch(body),
             "/api/progress": lambda: work.progress(body),

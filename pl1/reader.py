@@ -236,6 +236,35 @@ def _active_bins(counts, setup):
     return [left, right]
 
 
+def _occupied_span(counts):
+    """Strong, synchronous edge discontinuities are a hint, not a mask.
+
+    Without an independently confirmed SET never change the acquisition
+    window or silently remove a zero. Only suggest a fit cutoff when every
+    detector has an abrupt end: eight or more all-zero bins adjacent to
+    eight independently populated bins (>=10 photons each across the plane).
+    A late event in any channel prevents shortening past it. A dark detector
+    or a sparse, gradually fading edge gives no suggestion.
+    """
+    n = counts.shape[-1]
+    if n < 32:
+        return None
+    # Only sum full images missing a confirmed SET and having at least one
+    # all-zero edge. Use the union, never the intersection, of occupied bins.
+    if counts[..., :8].any() and counts[..., -8:].any():
+        return None
+    hist = counts.sum(axis=(1, 2), dtype=np.float64)
+    indices = np.flatnonzero(hist.any(axis=0))
+    if indices.size < 16:
+        return None
+    lo, hi = int(indices[0]), int(indices[-1]) + 1
+    if lo < 8 or not (hist[:, lo:lo+8] >= 10).all():
+        lo = 0
+    if n - hi < 8 or not (hist[:, hi-8:hi] >= 10).all():
+        hi = n
+    return None if (lo == 0 and hi == n) else [lo, hi]
+
+
 def _open(archive, series, setup, warnings):
     root = _core(archive)
     version = 1 if root.find("FileVersion") is None else _integer(root, "FileVersion/iVersionNumber")
@@ -287,13 +316,17 @@ def _open(archive, series, setup, warnings):
     info = _member(archive, "data/PrimaryDecayData.bin")
     counts, preview = _read_plane(archive, info, (nt, nc, ny, nx, nh), version, series)
     active = _active_bins(counts, setup) if len(warnings) == warnings_before_set else None
+    occupied = _occupied_span(counts) if active is None else None
+    if occupied:
+        warnings.append(f"各通道边缘出现连续全零道，建议核对 [{occupied[0]}, {occupied[1]})。"
+                        "这不是已确认的有效采集区，未自动裁剪或扣除。")
     time_ns = np.arange(nh, dtype=np.float64) * dt
     time_ns.flags.writeable = False
     metadata = {
         "file_version": version, "series": series, "series_count": nt,
         "channel_ids": ids, "bin_ns": dt, "tac_ns": tac, "macro_clock_hz": macro,
         "pixel_size_um": pixels, "bounds_um": bounds, "set_parameters": setup,
-        "active_bins": active,
+        "active_bins": active, "occupied_span": occupied,
         "acquisition": acquisition_info(root, setup, shape=(nt,nc,ny,nx,nh), series=series),
         "warnings": warnings, "synthetic": root.findtext("PL1Synthetic") == "true",
     }

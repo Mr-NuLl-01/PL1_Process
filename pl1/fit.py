@@ -26,7 +26,19 @@ STATUS = {
     8: "暗窗明显不平坦，可能仍有信号",
     9: "未定位可靠峰或峰后区间太短",
     10: "自动拟合区与参考暗窗重叠",
+    11: "该阶时间组不足，请提高 Res 或扩大窗口",
 }
+
+
+def categories(key):
+    """Labels shared by data, image and figure exports."""
+    if key in ("status", "requested_status", "status_1", "status_2"):
+        return STATUS
+    if key == "used_components":
+        return {0: "invalid", 1: "mono", 2: "double", 3: "triple"}
+    if key == "valid":
+        return {0: "invalid", 1: "valid"}
+    return None
 
 
 class FitCancelled(RuntimeError):
@@ -48,6 +60,9 @@ class FitConfig:
     background: float | None = None
     background_start: int | None = None
     background_stop: int | None = None
+    # Strict by default for existing scripts. With 'bic', components is a
+    # ceiling: lower orders compete only on the identical Poisson counts.
+    model_choice: str = "strict"
 
     @property
     def background_mode(self) -> str:
@@ -58,6 +73,17 @@ class FitConfig:
     @property
     def background_width(self) -> int:
         return 0 if self.background_start is None else self.background_stop - self.background_start
+
+    @property
+    def minimum_groups(self) -> int:
+        """At least one residual degree of freedom on the decay alone.
+
+        In a model comparison, higher orders may be unavailable in this
+        window. Mark those candidates explicitly instead of hiding an
+        estimable lower-order solution, or widening the window.
+        """
+        order = 1 if self.model_choice == "bic" else self.components
+        return 2*order + int(self.background is None) + 1
 
 
 def validate_background(cfg: FitConfig, n_bins: int, active=None, *, check_overlap=True):
@@ -140,6 +166,8 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         raise ValueError("指数个数须为 1–3，时间合并宽度和最大迭代数须为正整数且合并宽度不可超过窗口")
     if cfg.backend not in ("cpu", "cuda", "auto"):
         raise ValueError("请选择 cpu、cuda 或 auto")
+    if cfg.model_choice not in ("strict", "bic"):
+        raise ValueError("指数阶数策略须为 strict 或 bic")
     if not isfinite(cfg.dt_ns) or cfg.dt_ns <= 0:
         raise ValueError("原始时间分辨率必须为正数（ns/道）")
     if not isfinite(cfg.min_counts) or cfg.min_counts < 0:
@@ -151,8 +179,8 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         raise ValueError("寿命范围应满足 0 < 最小值 < 最大值，单位 ns")
     p = 2 * cfg.components + int(cfg.background is None)
     left = np.arange(0, n, cfg.rebin, dtype=np.int64)
-    if left.size <= p:
-        raise ValueError(f"时间合并后仅 {left.size} 点，当前模型至少需要 {p + 1} 点")
+    if left.size < cfg.minimum_groups:
+        raise ValueError(f"时间合并后仅 {left.size} 点，当前模型至少需要 {cfg.minimum_groups} 点")
     widths = np.minimum(n - left, cfg.rebin).astype(np.float64)
     return _Grid(stop, n, left, widths, left + (widths - 1) * .5, lo, hi, p)
 
@@ -276,8 +304,14 @@ def _profile_background(xp, y, signal, widths, current):
     return xp.where(at_zero, 0., b)
 
 
-def _solve_batch(xp, y, seed, grid, cfg, cancel):
-    """Damped Fisher scoring in log-space with a per-trace trust parameter."""
+def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False):
+    """Damped Fisher scoring, with an optional linear background coordinate.
+
+    For sparse tails the log B step can stall as B tends to zero. In the
+    alternative search we use a projected additive step for B, including
+    its one-sided score at the boundary. The model, likelihood and reported
+    Fisher errors are the same as for the multiplicative search.
+    """
     k = cfg.components
     with_ref = cfg.background_width > 0
     left = xp.asarray(np.r_[grid.left, 0] if with_ref else grid.left, dtype=xp.float64)
@@ -300,6 +334,8 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel):
             break
         yp, th = y[active], theta[active]
         mu, jac = _model(xp, th, left, widths, cfg, True, reference=with_ref)
+        if linear_floor and cfg.background is None:
+            jac[:, -1] = widths
         score, info = _fisher(xp, yp, mu, jac, refine=iteration >= 14)
         scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2), 1.e-16))
         h = info / (scale[:, :, None] * scale[:, None, :])
@@ -311,6 +347,9 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel):
         step = xp.linalg.solve(h + lam[:, None, None] * diag, g[..., None])[..., 0] / scale
         # Limit individual log steps, especially a background tending to 0.
         proposal = xp.clip(th + xp.clip(step, -1.5, 1.5), low, high)
+        if linear_floor and cfg.background is None:
+            rate = xp.exp(th[:, -1]) + step[:, -1]
+            proposal[:, -1] = xp.log(xp.clip(rate, 1.e-12, 1.e30))
         trial = _model(xp, proposal, left, widths, cfg, reference=with_ref)
         # Improvement in the negative log likelihood; constants cancel.
         improvement = ((mu - trial) + yp * (xp.log(trial) - xp.log(mu))).sum(1)
@@ -344,6 +383,43 @@ _SEEDS = {
     2: [([.25, 1.65], [.4, .6]), ([.55, 3.9], [.8, .2])],
     3: [([.12, .68, 2.8], [.25, .4, .35]), ([.32, 1.3, 6.], [.5, .35, .15])],
 }
+
+
+def _duration_seed(y, grid, cfg, reference):
+    """Independent multi-exponential seed from the time span, not the mean.
+
+    Strong backgrounds and long tails can make two moment seeds converge
+    to nearly the same spike. Place well separated lifetime atoms across
+    the observed span, then update only the nonnegative amplitudes by a
+    few Poisson mixture (EM) steps. All time groups, including residual
+    partial groups and a separate reference observation, enter unchanged.
+    This is an initialization, never a substituted fit or a lifetime prior.
+    """
+    k = cfg.components
+    positions = [.024, .32] if k == 2 else [.010, .065, .42]
+    tau = np.clip(grid.n * cfg.dt_ns * np.asarray(positions), grid.lo, grid.hi)
+    # Respect restrictive user bounds without starting two atoms coincident.
+    if np.any(np.diff(tau) <= .03 * tau[:-1]):
+        tau = np.geomspace(grid.lo, grid.hi, 2*k+1)[1::2]
+    q = cfg.dt_ns / tau[:, None]
+    design = np.exp(-q * grid.left) * np.expm1(-q * grid.widths) / np.expm1(-q)
+    if reference is not None:
+        design = np.column_stack((design, np.zeros(k)))
+        y = np.column_stack((y, reference))
+    if cfg.background is None:
+        widths = grid.widths if reference is None else np.r_[grid.widths, cfg.background_width]
+        design = np.vstack((design, widths))
+        floor = 0.
+    else:
+        floor = cfg.background * grid.widths
+    exposure = design.sum(1)
+    rates = np.maximum(y.sum(1, keepdims=True), 1.) / (len(design) * exposure)
+    for _ in range(8):
+        rates *= (y / np.maximum(rates @ design + floor, 1.e-140)) @ design.T / exposure
+    fields = [rates[:, :k], np.broadcast_to(tau, (len(y), k))]
+    if cfg.background is None:
+        fields.append(rates[:, -1:])
+    return np.log(np.maximum(np.concatenate(fields, axis=1), 1.e-12))
 
 
 def _choose(first, second, p):
@@ -385,6 +461,24 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
             alternative = np.log(np.column_stack(fields))
             other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg, cancel)
             best[retry] = _choose(best[retry], other, grid.p)
+    else:
+        k = cfg.components
+        tau = np.sort(np.exp(best[:, k:2*k]), axis=1)
+        # A second family of starts only for suspect minima; do not charge
+        # every pixel the full retry cost. Never discard a better solution
+        # just because a competing seed happens to have converged.
+        retry = ((best[:, grid.p+1] == 0) |
+                 (tau[:, 0] <= grid.lo * 1.00001) |
+                 (tau[:, -1] >= grid.hi * .99999) |
+                 (np.diff(tau, axis=1) <= .05 * tau[:, :-1]).any(1) |
+                 ~np.isfinite(best).all(1))
+        if np.any(retry):
+            _check(cancel)
+            alternative = _duration_seed(y[retry], grid, cfg,
+                                         None if reference is None else reference[retry])
+            other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg,
+                                 cancel, linear_floor=True)
+            best[retry] = _choose(best[retry], other, grid.p)
     return best
 
 
@@ -422,12 +516,21 @@ def available_backends() -> tuple[str, ...]:
     return ("cpu", "cuda") if cuda_status()[0] else ("cpu",)
 
 
-def _empty(size: int, k: int):
+def _empty(size: int, k: int, choice: str = "strict"):
     fields = ["tau_amp", "tau_int", "background", "quality", "counts", "bic"]
     fields += [f"{key}_{i+1}" for i in range(k) for key in ("amp", "tau", "tau_se")]
     out = {key: np.full(size, np.nan) for key in fields}
     out["status"] = np.full(size, 7, dtype=np.int16)
     out["valid"] = np.zeros(size, dtype=bool)
+    if k > 1:
+        out["used_components"] = np.zeros(size, dtype=np.int16)
+        out["max_relative_se"] = np.full(size, np.nan)
+        if choice == "bic":
+            out["bic_gap"] = np.full(size, np.nan)
+            for order in range(1, k + 1):
+                out[f"bic_{order}"] = np.full(size, np.nan)
+                key = "requested_status" if order == k else f"status_{order}"
+                out[key] = np.full(size, 7, dtype=np.int16)
     return out
 
 
@@ -474,12 +577,68 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     if k == 1:
         out["tau_amp"][ix] = out["tau_int"][ix] = tau[:, 0]
     else:
+        out["used_components"][ix] = k
+        out["max_relative_se"][ix] = (err / tau).max(1)
         out["tau_amp"][ix] = (a * tau).sum(1) / a.sum(1)
         out["tau_int"][ix] = (a * tau**2).sum(1) / (a * tau).sum(1)
     for i in range(k):
         out[f"amp_{i+1}"][ix] = a[:, i]
         out[f"tau_{i+1}"][ix] = tau[:, i]
         out[f"tau_se_{i+1}"][ix] = err[:, i]
+
+
+def _copy_rejection(out, rows):
+    """Record screening failures applying to every order before any solve."""
+    if "requested_status" in out:
+        for key in out:
+            if key == "requested_status" or key.startswith("status_"):
+                out[key][rows] = out["status"][rows]
+
+
+def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference):
+    """Compete complete, independently estimated models, not individual terms.
+
+    All candidates share y, time origin, grouping, reference and pixel support.
+    For N observations and p free parameters, D + p log(N) differs from BIC
+    by a data-only term. N counts time groups plus one independent reference
+    total, never the number of photons. Only valid candidates enter the sort.
+    """
+    k = cfg.components
+    if cfg.model_choice == "strict" or k == 1:
+        _record(out, rows, _fit_batch(xp, y, grid, cfg, cancel, reference), grid, cfg)
+        return
+    best = np.full(len(y), np.inf)
+    second = np.full(len(y), np.inf)
+    rr = np.arange(len(y))
+    for order in range(1, k + 1):
+        _check(cancel)
+        control = replace(cfg, components=order, model_choice="strict")
+        spec = replace(grid, p=2*order + int(cfg.background is None))
+        key = "requested_status" if order == k else f"status_{order}"
+        if len(grid.left) < control.minimum_groups:
+            out[key][rows] = 11
+            continue
+        values = _empty(len(y), order)
+        _record(values, rr, _fit_batch(xp, y, spec, control, cancel, reference), spec, control)
+        out[f"bic_{order}"][rows] = values["bic"]
+        out[key][rows] = values["status"]
+        criterion = np.where(values["valid"], values["bic"], np.inf)
+        better = criterion < best - 1.e-7
+        second = np.where(better, best, np.minimum(criterion, second))
+        best = np.where(better, criterion, best)
+        if better.any():
+            # Ascending order means no stale higher-order entries survive.
+            selected = rows[better]
+            for field, array in values.items():
+                if field != "counts":
+                    out[field][selected] = array[better]
+            out["used_components"][selected] = order
+            if order == 1:
+                out["max_relative_se"][selected] = values["tau_se_1"][better] / values["tau_1"][better]
+    gap = np.isfinite(second)
+    out["bic_gap"][rows[gap]] = np.maximum(0., second[gap] - best[gap])
+    failed = rows[~np.isfinite(best)]
+    out["status"][failed] = out["requested_status"][failed]
 
 
 def _early_excess(y, total, grid, fixed):
@@ -515,7 +674,7 @@ def _early_excess(y, total, grid, fixed):
 def _run(data, cfg, grid, xp, progress, cancel):
     shape = data.shape[:-1]
     size = int(np.prod(shape))
-    out = _empty(size, cfg.components)
+    out = _empty(size, cfg.components, cfg.model_choice)
     budget = 1_048_576 if xp is not np else 131_072
     contiguous = data.reshape(size, -1) if data.flags.c_contiguous or not shape else None
     width = data.shape[-1] if contiguous is None else grid.n + cfg.background_width
@@ -553,11 +712,11 @@ def _run(data, cfg, grid, xp, progress, cancel):
             good &= np.isfinite(reference) & (window >= 0).all(1)
             drift = reference_drift(window)
         out["status"][sl] = np.select([~good, low, ~decay, drift], [2, 1, 3, 8], default=7)
+        _copy_rejection(out, sl)
         fit = good & ~low & decay & ~drift
         if np.any(fit):
             extra = reference[fit] if reference is not None else None
-            result = _fit_batch(xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel, extra)
-            _record(out, rows[fit], result, grid, cfg)
+            _fit_orders(out, rows[fit], xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel, extra)
         if progress:
             progress(sl.stop, size)
     _check(cancel)
@@ -620,9 +779,10 @@ def replay_trace(y, cfg: FitConfig, values: dict, backend: str, note: str = "") 
     observed = _bin(y, grid, cfg)
     fitted = np.full(observed.shape, np.nan)
     if values["valid"]:
-        pars = [values[f"{key}_{i+1}"] for key in ("amp", "tau") for i in range(cfg.components)]
+        used = int(values.get("used_components", cfg.components))
+        pars = [values[f"{key}_{i+1}"] for key in ("amp", "tau") for i in range(used)]
         # Replay the stored rate, including an exact boundary optimum B=0.
-        frozen = replace(cfg, background=values["background"])
+        frozen = replace(cfg, components=used, background=values["background"])
         fitted = _model(np, np.log([pars]), grid.left, grid.widths, frozen)[0]
     return PointResult(values, time_ns, observed, fitted, observed - fitted, backend, note)
 
@@ -635,11 +795,12 @@ def trace_components(n_bins: int, cfg: FitConfig, values: dict):
     grouped = np.full((k, len(grid.left)), np.nan)
     model = np.full(n_bins, np.nan)
     if values["valid"]:
-        a = np.asarray([values[f"amp_{i+1}"] for i in range(k)])
-        tau = np.asarray([values[f"tau_{i+1}"] for i in range(k)])
+        used = int(values.get("used_components", k))
+        a = np.asarray([values[f"amp_{i+1}"] for i in range(used)])
+        tau = np.asarray([values[f"tau_{i+1}"] for i in range(used)])
         rel_time = cfg.dt_ns * np.arange(grid.n)
         tail = a[:, None] * np.exp(-rel_time / tau[:, None])
-        native[:, cfg.start:grid.stop] = tail
+        native[:used, cfg.start:grid.stop] = tail
         model[cfg.start:grid.stop] = tail.sum(axis=0) + values["background"]
-        grouped = np.add.reduceat(tail, grid.left, axis=1)
+        grouped[:used] = np.add.reduceat(tail, grid.left, axis=1)
     return native, grouped, model
