@@ -2,6 +2,8 @@
 
 **一套在本机运行的单光子成像与 TRPL 拟合工作台。** 打开 ISS 时间域数据，先看每个像素收到了多少光子，再从衰减曲线估计寿命。光强、寿命、选点、框选区域和直方图同步显示。界面使用中文，数据处理只需 NumPy 和 Pillow；可选 CuPy/CUDA。
 
+[图文快速上手](docs/quickstart.md) · [离线 HTML 手册](docs/manual.html)（点 **Download raw file**，下载后双击打开）
+
 ## 2.0 新增内容
 
 - **数值 TIFF 工作台**：直接打开单页灰度 TIFF（光强、寿命或任意标量），浏览和统计原值，另存 CSV/TIFF 或制作图件；不会将静态图当作可拟合的原始时间数据。
@@ -50,7 +52,9 @@ python -m pl1 convert out/helix/intensity.tif --tiff-kind intensity --histogram 
 
 ## 文档
 
-- [使用手册](docs/user-guide.md)：界面、操作案例、归一化、参数选择、结果核对、GPU 与常见问题。
+- [图文快速上手](docs/quickstart.md)：GitHub 内可直接阅读，附五张合成样本图。
+- [离线 HTML 手册](docs/manual.html)：下载单文件，支持查找、图示放大和打印。
+- [详细使用说明](docs/user-guide.md)：界面、操作案例、归一化、参数选择、结果核对、GPU 与常见问题。
 - [开发指南](docs/development.md)：模块边界、Python API、接口、测试、打包与隐私。
 - [格式说明](docs/format.md)：文件成员、通道、时间轴、SET 配对、版本限制、样例真值。
 - [拟合说明](docs/fitting.md)：模型、统计假设、数值求解、诊断和性能测试。
