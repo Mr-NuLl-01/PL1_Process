@@ -1,0 +1,148 @@
+# PL1 Process 1.0 · 开发与复现
+
+## 开发环境
+
+建议 Python 3.12 x64，支持 Python ≥3.11。运行时只依赖 NumPy、Pillow；CUDA 是可选后端。客户端为原生 HTML/CSS 与 ES modules，Canvas 负责数值视图，无 Node 构建流程、第三方前端库、遥测或远端分析服务。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pl1 doctor
+.\.venv\Scripts\python.exe -m pl1
+```
+
+这些命令从**源码根目录**执行。Linux/macOS 可将解释器替换为对应的 `python3` 和 `.venv/bin/python`；打包 Windows EXE 仍需 Windows。若要把模块装入另一工程，可在干净源码副本内运行 `python -m pip install .`；命令行名 `pl1-process`。不要把未审查文件放在 `pl1/static/` 下。
+
+## 架构与不变量
+
+| 模块 | 接口和责任 |
+| --- | --- |
+| `reader.py` | `load_dataset(path, set_path=None, *, series=0)`：按时刻读取，返回 `Dataset`。保留整型 `[C,Y,X,H]` 原始计数、ADC 左边缘时间、通道名与标定；不会凭寿命预览字段推断强度。 |
+| `examples.py` | `make_examples(directory)`：从解析光场和噪声模型生成原生 v1、SET 与已知真值；不读取测量。 |
+| `fit.py` | 无状态的 `fit_trace` / `fit_map`。每条记录最后一维是时间。NumPy/CuPy 使用同一双精度求解流程；参数与统计量见[拟合原理](fitting.md)。 |
+| `analysis.py` | `Analysis` 对应一个数据集、一个通道。`Settings` 冻结参数，`MapRun` 绑定结果与设置。实施窗口、邻域总和、选区和逐分量占比；不更改原始强度。 |
+| `exports.py` | 统计与色表、原值或归一化的 TIFF/CSV/PNG、直方图、全窗时间矩和相量。 |
+| `reference.py` | 同尺寸单页 TIFF 的逐像素数值比较。不重采样、不尝试方向组合、不优化拟合参数。 |
+| `results.py` | GUI/CLI 共用。曲线按原生道输出，地图按 Y×X 输出，完整包生成 `analysis.json` 和逐文件 SHA-256。 |
+| `workspace.py` | 管理导入、拟合任务、内存状态与版本。文件/通道/时刻变更提高 epoch；已完成的图层变更提高 rev。计算采用单一后台任务，不向用户发布部分地图。 |
+| `server.py` | 仅绑定 `127.0.0.1` 的本机桥接器；静态资源白名单、临时工作副本、文件下载和窗口生命周期。 |
+| `static/app.js` / `static/plots.js` | 控件、状态同步、标签与对话框 / 图层渲染、时间窗手势、等比缩放、绘图。数值与显示颜色分开。 |
+| `cli.py` | GUI、生成、检查、分析、诊断统一入口，源码、独立运行时与 PyInstaller 共用。 |
+
+通道与时刻在 Python、内部 API 中从 0 开始，CLI 的 `--channel` 和 `--series` 从 1 开始。图像的 X/Y、时间门均从 0 起。空间 ROI 为包含两端的 `[x0,y0,x1,y1]`；时间门为左闭右开 `[start,stop)`。两者端点语义不同。
+
+## 在 Python 中复算
+
+下例在临时目录创建两组样本，选择第二组的第二个探测器，分别算一个点和全图，记录参数与曲线，并对照合成真值。实际使用时将临时输出改成新的持久路径。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import numpy as np
+
+from pl1.analysis import Analysis, make_settings
+from pl1.examples import make_examples
+from pl1.reader import load_dataset
+from pl1.results import write_results
+
+with TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    mono, dual = make_examples(base / "samples")
+    ds = load_dataset(dual)
+    scan = Analysis(ds, channel=1)
+    cfg = make_settings(ds, {
+        **scan.defaults, "start": 31, "stop": 256,
+        "components": 2, "backend": "cpu", "radius": 0, "rebin": 1,
+    })
+    point = scan.point({"x": 40, "y": 32}, cfg)
+    run = scan.run(cfg)
+    maps = run.result.maps
+    with np.load(dual.with_suffix(".truth.npz")) as truth:
+        target = truth["tau_alpha_ns"][1]
+        valid = maps["valid"]
+        print(valid.sum(), np.median(abs(maps["tau_amp"][valid] / target[valid] - 1)))
+    write_results(base / "result", scan, run, trace=point,
+                  extra=scan.experimental(), figures=["intensity", "tau_amp", "status"])
+```
+
+低层 `fit_map(data, cfg, progress=None, cancel=None)` 接受任意前导维，进度回调为 `progress(已处理曲线数,总曲线数)`，取消回调返回真时抛出 `FitCancelled`。地图输出恢复原前导维度。低层 `FitConfig.background` 指传入曲线每原始道的总背景；`Analysis` 的固定背景输入则按每像素每原始道定义，自动乘以真实邻域面积。
+
+### 命令行和批量处理
+
+```powershell
+python -m pl1 --help
+python -m pl1 examples -o out/examples
+python -m pl1 inspect out/examples/Mosaic_dual.iss-tdflim --channel 2
+python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --series 1 --backend cpu --components 2 --start 31 --stop 256 --res 256 --min-counts 50 --radius 0 --point 40 32 -o out/ch2
+python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --start 31 --components 2 --reference out/ch2/tau_amp.tif --reference-key tau_amp -o out/check
+```
+
+`run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 默认开始位置按本次 rebin 和峰位计算；GUI 手动改 Res 仍保留正在观察的区间，点「取峰后」可重新定位。
+
+## 本机桥接与状态一致性
+
+首次从随机本机端口的临时地址打开。静态 GET 只允许五个内置资源。客户端将地址片段中的会话标识保存到当前标签页的 `sessionStorage` 后移除地址片段；POST 必须附相应的 `X-PL-Session`。工作台不提供目录枚举、任意本地路径读取、网络转发或远程共享功能。
+
+- `startup` 返回版本、后端自检、色表、状态码和工作区；`info` 仅返回工作区。
+- `upload` 以主文件在前、可选 SET 在后的本机二进制流发送，`X-PL-Set-Length` 声明尾部 SET 长度，`X-PL-Name` 仅提供编码后的显示名称；写临时目录时用固定名称。`demo` 按 0/1 选择示例，`select` 切换通道或时刻。失败不替换成功载入的数据。
+- `point` 接受选点、可选 ROI 与参数。`run` 返回任务号，`progress` 查询，`cancel` 发出协作取消信号。仅完全成功的结果可替换此前图层。旧版本请求返回 409，需刷新。
+- `image` 返回小端 float64 的 base64 数值、形状、直方图和单位。单独的 NaN 保留在浮点缓冲；JSON 中无效统计量以 null 表示。`experimental` 增删实验图层。
+- `reference` 以二进制发送不超过 128 MiB 的 TIFF，`X-PL-Spec` 指定版本与比较对象；`clear-reference` 释放它。比较指标可在 `analysis.json` 内复核。
+- `export` 接受已存在的字段名、显示设置、分析参数和导出类型；目录名由程序生成。`ping` 供空闲判断，`quit` 主动退出。
+
+所有动作路径均以 `/api/` 开头。本接口是本地 UI 的内部实现，不作为远程服务暴露。第三方批处理应优先使用 CLI 或 Python 接口。
+
+## 测试与验收
+
+```powershell
+python -m pytest -q
+python scripts/benchmark_fit.py --backend cpu --repeat 3
+# CUDA 能自检通过后才运行：
+python scripts/benchmark_fit.py --backend both --repeat 3
+# 仅开发 QA 需要 Playwright，正常运行无需：
+python -m pip install playwright
+python -m playwright install chromium
+python scripts/gui_smoke.py --screenshots out/gui
+```
+
+`gui_smoke.py` 也可用 `--browser` 指向已安装的 Chrome/Edge，或用 `--executable` 指向冻结的 PL1 程序。它通过本机工作台真实导入合成原生文件，切换第二通道、手动拖动窗、框选、取消重算、校验归一化与数值 TIFF、导出六类文件、逐项核对 SHA-256，检查网页未请求外部资源。截图优先使用全新目录。测试不会读取项目目录以外的实验数据。
+
+合成数据的 CPU 验收以已知起点和同模型比较。原生分辨率下，`benchmark_fit.py` 要求每组有效率至少 99%，两种平均寿命的绝对相对误差中位数 ≤5%、P95 ≤20%。双后端比较另要求状态一致率 ≥99%，共同有效像素的两种平均寿命相对差 P99 ≤0.1%。这只衡量已有模型的数值实现，不代表仪器校准、真实材料准确度或 GPU 必然更快。没有 CUDA 的机器会跳过硬件一致性测试，其他测试照常执行。
+
+## 构建两种 Windows 交付物
+
+### A. Windows 原生 PyInstaller
+
+推荐 Windows 64 位 Python 3.12 的干净虚拟环境，不含 CuPy。双击 `build_windows.cmd` 或运行：
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python scripts/build_windows.py
+```
+
+生成 `dist/PL1_Process/PL1_Process.exe`、`dist/PL1_Process_Windows_x64.zip` 及 SHA-256 文本。整个文件夹共同构成应用。构建会先用独立程序运行 help、doctor、生成、inspect 和含点拟合的全图 CPU 分析，再加入两组合成数据、文档和许可说明，最后核对归档 CRC。已有构建不会被覆盖，再次运行用 `--output dist-next`。非 Windows 环境可额外运行 `--smoke-native` 验证本平台冻结逻辑，它不生成 Windows EXE。
+
+### B. 独立运行时离线包
+
+`scripts/build_windows.py --embedded-dir DIR --output dist-offline` 从以下三个官方发行档案组成用户态运行时。DIR 只需存放这三份**未改名、未解压的档案**。脚本不自动下载，解包前按内置 SHA-256 核对每个文件。可查 [Python 嵌入式发行说明](https://docs.python.org/3.12/using/windows.html#the-embeddable-package)、[Python 3.12.10 下载与签名清单](https://www.python.org/downloads/release/python-31210/)、[NumPy 官方发行页](https://pypi.org/project/numpy/2.3.5/#files) 和 [Pillow 官方发行页](https://pypi.org/project/pillow/12.2.0/#files)。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| python-3.12.10-embed-amd64.zip | `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3` |
+| numpy-2.3.5-cp312-cp312-win_amd64.whl | `86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa` |
+| pillow-12.2.0-cp312-cp312-win_amd64.whl | `7f84204dee22a783350679a0333981df803dac21a0190d706a50475e361c93f5` |
+
+```powershell
+mkdir runtime-inputs
+curl.exe -fL https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip -o runtime-inputs/python-3.12.10-embed-amd64.zip
+python -m pip download --platform win_amd64 --python-version 312 --implementation cp --abi cp312 --only-binary=:all: --no-deps -d runtime-inputs numpy==2.3.5 pillow==12.2.0
+python scripts/build_windows.py --embedded-dir runtime-inputs --output dist-offline
+```
+
+生成 `PL1_Process_Windows_x64_Offline.zip`。解压后的 `runtime/python312._pth` 仅指向此发行包的标准库、依赖与程序目录。第三方原始许可证保留在 `runtime/LICENSE.txt` 及 `runtime/packages/*.dist-info` 下。更新依赖时需重新核对上游发布摘要、Windows ABI、依赖及其许可，不能只改文件名。非 Windows 平台装配与校验压缩包不等于在实体 Windows 上运行。
+
+### 发布与隐私
+
+只提交源代码、测试、文档和工作流。`.gitignore` 是额外保护，不替代发布前的逐文件复核。不要把测量文件、原厂图片、日志、测试截图、样本文件名和真实数据衍生结果提交仓库或自动上传到 CI。发布测试数据只运行 `make_examples`，不要将其他目录递归加入交付包。用户自己的导出文件同样属于实验数据。

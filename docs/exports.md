@@ -1,0 +1,53 @@
+# 从数值图到可复核的结果
+
+想比较两个样品的寿命，请用相同的通道、拟合门、模型、空间半径和显示范围，先对照有效像素与状态图，再比较数值。**不能用两张分别自动拉伸或归一化的 PNG 来判断哪个样品绝对寿命更长。** 拟合量定义见 [拟合说明](fitting.md)，采集与像素结构见 [格式说明](format.md)。
+
+## 选择文件
+
+| 目的 | 格式 | 具体约定 |
+|---|---|---|
+| 在 Fiji/ImageJ 等工具继续计算 | TIFF | 单页单通道 IEEE float32，原始行列、无调色、无压缩。无法表示的值（溢出或非零下溢为零）会阻止导出。超过 2²⁴ 的整数不保证逐个精确，请保留 CSV。|
+| 在 Python、Origin 或表格工具复算 | CSV | 逗号分隔的二维数值矩阵，无表头、无额外索引。未归一化的整数直接输出十进制整数；浮点数保留 17 位有效数字。表格软件本身可能限制有效位数。|
+| 用于图版或记录当前显示 | PNG | 带标尺、单位、色条和超量程计数的展示图。最近邻缩放，不跨像素插值；每个颜色仅代表一个显示区间。|
+| 对照像素分布 | 直方图 CSV | 列为 `left,right,count`，数值区间左闭右开，最后一区间也包含右端点。计数对象是**像素**，不是光子数。|
+
+工作台单图导出按当前归一化开关生成，文件名带 `_norm` 表示已归一化。**整包导出的 TIFF、CSV 矩阵与配套直方图始终保留未归一化的数值**；PNG 可随视图归一化或裁剪色阶。建议同时保留 `analysis.json`（参数、状态含义等）与 `SHA256SUMS.txt`。数值矩阵 CSV 本身不含单位、掩膜来源或采集元数据。Python 接口直接指定同名输出时，会在成功写完临时文件后才替换目标文件。
+
+- **坐标：** 数组为 `[y, x]`，左上角是 `[0, 0]`，先行后列，向右为 x 正向，向下为 y 正向。PNG 的轴以首像素中心为原点，不是载物台绝对坐标。已知步长 `[dx, dy]`（µm/px）时按物理宽高比显示，坐标为 `x·dx, y·dy`，TIFF 的 X/YResolution 为 `10000/dx, 10000/dy` 像素/厘米。未知时 PNG 标 px，TIFF 不虚构物理单位。
+- **空值：** 失败的寿命、掩码排除和非有限输入在数值图中均为 NaN，PNG 以浅灰棋盘格标示；零个光子本身仍是有效的强度零值。不能把 NaN 换成寿命 0。区分失败原因应读 `status`，其中 0 表示有效；`valid` 掩码则是 1 表示有效。
+- **归一化：** 在单张图全部有效像素上取 `(x−min)/(max−min)`；不是按行或通道间联合计算，也不使用色条上下限。常数图有效位置记 0，空图全部为 NaN。统计量基于有效像素，标准差使用总体定义；空图统计为 null，直方图在 [0,1] 提供空区间。
+- **显示：** 一般连续量的自动色阶取 P01–P99，退化时回退到最小–最大值，常数时给出包含该值的非零区间。归一化 PNG 默认取 [0,1]。低于/高于上下限的像素只在 PNG 中显示为端点色，图下给出数量，直方图不随色条截断。类别图采用离散码、标签与像素数，不将状态视为连续物理量。
+- **溯源：** Pillow 可用 `json.loads(im.tag_v2[270])` 读取 TIFF 的 ImageDescription，或 `json.loads(im.info["PL1"])` 读取 PNG 的附加信息。后者包括色板、色条范围、超限数与图像区域 `[left, top, width, height]`。这些字段不是原厂元数据。导出内容仍可能含真实测量值，请自行决定是否分享。
+
+## 色板和可复算示例
+
+优先使用亮度单调的 Viridis、Inferno、Magma、Cividis 或灰阶；比较有符号差值可使用 `balance` 配合关于零对称的上下限。Turbo、光谱与绿黑黄红可用于快速目视，颜色明暗不保证按数值递增。这里的命名色板是少量控制点的近似，非原厂色表或第三方逐点复制。界面与 PNG 共用 `color_lut` 生成的 256 级 RGB 表，归一化后用 `floor(255·clip(f,0,1)+0.5)` 索引。色表设计参考 [BIDS 的连续色表](https://github.com/BIDS/colormap/blob/master/colormaps.py)。
+
+```python
+from pathlib import Path
+import json
+import numpy as np
+from PIL import Image
+from pl1.exports import export_array, export_histogram, histogram
+
+out = Path("result")
+a = np.array([[0.6, 2.8, 3.5], [1.4, np.nan, 5.1]])
+params = dict(units="ns", label="Lifetime", pixel_size_um=(0.5, 0.4))
+export_array(out / "tau.tif", a, **params)
+export_array(out / "tau.csv", a, **params)
+export_array(out / "tau.png", a, **params, cmap="inferno", vmin=0, vmax=4)
+export_array(out / "tau_norm.csv", a, normalize=True)
+export_histogram(out / "tau_histogram.csv", histogram(a, bins=32))
+with Image.open(out / "tau.tif") as im:
+    assert json.loads(im.tag_v2[270])["valid_count"] == 5
+    np.testing.assert_equal(np.asarray(im), a.astype(np.float32))
+assert np.loadtxt(out / "tau.csv", delimiter=",")[1, 2] == 5.1  # 未被色条 4 截断
+```
+
+## 实验性：不拟合也能提取的时间信息
+
+这一组只使用当前通道的**全时窗原生直方图**，不跟随拟合时间门、时间合并或空间邻域。记每个像素各道计数为 `nᵢ`、道中心为 `tᵢ`（ns），权重 `wᵢ=nᵢ/Σnᵢ`。总计数为零、有负数或非有限数时，该像素的四个输出均为 NaN。
+
+- `mean_arrival = Σ wᵢ tᵢ`，`arrival_std = √Σ wᵢ(tᵢ−mean_arrival)²`，分别度量平均到达时间和时间分布宽度，单位 ns。
+- `phasor_g + i·phasor_s = Σ wᵢ exp(+2πi tᵢ/T)`，为无量纲的一阶傅里叶坐标。默认 `T = 道数 × 原生道宽`，不是由宏时钟猜测的激光周期。Python 接口可显式传入周期：`derived_maps(ds.time_ns + ds.bin_ns/2, ds.counts[0], period_ns=T)`。非均匀道中心必须给出周期。
+- 用同一采集窗口检查空间异质性时，可用 G/S 对照计数图，查看差异是来自计数多少还是时间分布形状。时间零点移动会旋转相量；背景、IRF、门截断和通道延迟也会影响这些量。没有做响应校正和标准样品标定，**不能把它们当作校正后的绝对寿命、组分比例或材料判别**。方法背景：[Digman 等，Biophysical Journal 94, L14–L16 (2008)](https://doi.org/10.1529/biophysj.107.120154)。

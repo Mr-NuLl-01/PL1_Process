@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pl1-process"
+version = "1.0.0"
+description = "Local TRPL and single-photon time-domain mapping workbench"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26,<3", "Pillow>=10.2,<14"]
+readme = "README.md"
+
+[project.scripts]
+pl1-process = "pl1.cli:main"
+
+[tool.setuptools]
+packages = ["pl1"]
+
+[tool.setuptools.package-data]
+pl1 = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
