@@ -20,10 +20,13 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-STATIC = ("index.html", "app.js", "plots.js", "style.css", "mark.svg")
+STATIC = ("index.html", "app.js", "plots.js", "style.css", "mark.svg",
+          "phasor.js", "phasor.css", "ffs.js")
 MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fit",
-           "reader", "reference", "results", "server", "workspace")
-DOCS = ("user-guide", "development", "format", "fitting", "exports")
+           "reader", "reference", "results", "server", "workspace", "tiff",
+           "distribution", "figures", "phasor", "ffs", "acquisition")
+DOCS = ("user-guide", "development", "format", "fitting", "exports",
+        "figures", "Phasor", "ffs", "acquisition")
 ARCHIVES = {
     "python-3.12.10-embed-amd64.zip": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     "numpy-2.3.5-cp312-cp312-win_amd64.whl": "86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa",
@@ -102,7 +105,9 @@ def freeze(temp, folder):
     for parts in (["--help"], ["doctor"], ["examples", "-o", str(temp / "generated")],
                   ["inspect", str(temp / "generated" / "Helix_mono.iss-tdflim")],
                   ["run", str(temp / "generated" / "Helix_mono.iss-tdflim"),
-                   "--backend", "cpu", "--point", "48", "36", "-o", str(temp / "analysis")]):
+                   "--backend", "cpu", "--point", "48", "36", "-o", str(temp / "analysis")],
+                  ["convert", str(temp / "analysis" / "tau_int.tif"), "--tiff-kind", "lifetime",
+                   "--title", "PL1 release smoke", "-o", str(temp / "export.svg")]):
         subprocess.run([str(binary), *parts], cwd=temp, check=True,
                        stdout=subprocess.DEVNULL, timeout=90)
     _notices(folder)
@@ -159,9 +164,9 @@ def add_instructions(folder, executable):
         "PL1 Process  |  Windows x64  |  CPU\n\n"
         f"1. 将整个 ZIP 解压到本地普通目录，双击 {executable}。不要只拖出单个程序。\n"
         "2. 等待本机工作台打开。没有自动打开时，将终端中的 127.0.0.1 地址完整复制到 Edge。\n"
-        "3. 初始画面为合成示例。点「打开数据」，同时选主文件和同名 SET；可选双通道。\n"
-        "4. 点地图查看单点，拖动下方曲线设时间范围，点「拟合全图」，再导出。\n"
-        "5. 结束时点齿轮 → 退出程序。使用说明见 docs/user-guide.md。\n\n"
+        "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）或单页数值 TIFF。\n"
+        "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
+        "5. 结束时点文件 → 退出。使用说明见 docs/user-guide.md。\n\n"
         "程序无需安装 Python 或联网。使用 CUDA 请按说明启动源码版，不要修改便携运行时。\n"
         "拟合是原始计数的指数尾段估计，不是原厂软件的反卷积重建。\n"
         "示例全由程序合成，不是测量结果。核对校验可使用 SHA256SUMS.txt。\n"

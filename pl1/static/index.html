@@ -6,11 +6,18 @@
 <title>PL1 Process · 单光子成像</title>
 <link rel="icon" href="/mark.svg">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/phasor.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body>
 <header class="topbar">
   <div class="brand"><img src="/mark.svg" alt=""><b>PL1</b> Process</div>
+  <nav class="topnav" aria-label="主菜单">
+    <button id="file-menu" class="text-btn">文件</button>
+    <button id="settings-menu" class="text-btn">设置</button>
+    <button id="experiment-menu" class="text-btn experiment">实验性功能</button>
+    <button id="help-menu" class="text-btn">帮助</button>
+  </nav>
   <div class="source">
     <button id="about-file" class="file-info" title="查看采集信息"><i data-icon="layers"></i><strong id="filename">正在载入…</strong><span id="synthetic" class="pill warm" hidden>合成示例</span><i data-icon="info"></i></button>
     <small id="dimensions" class="mono"></small>
@@ -23,6 +30,16 @@
 </header>
 <main>
   <aside>
+    <section id="tiff-controls" class="tiff-controls" hidden>
+      <span class="eyebrow">NUMERIC IMAGE</span>
+      <h2>数值 TIFF 工作台</h2>
+      <p>保留每个像素的数值。可查看区域分布，转换格式，调整色标并输出图件。</p>
+      <div class="tiff-caveat"><i data-icon="info"></i><p>此文件只有结果图，没有逐点的 TRPL 时间道，不能用它重新拟合寿命。</p></div>
+      <button id="tiff-figure" class="button primary"><i data-icon="picture"></i>图件设置与导出</button>
+      <button id="tiff-colors" class="button"><i data-icon="sliders"></i>调色与归一化</button>
+      <button id="tiff-hist" class="button"><i data-icon="chart"></i>直方图设置</button>
+      <div id="tiff-selection" role="status"></div>
+    </section>
     <div class="titlebar"><h2><i data-icon="sliders"></i>分析参数</h2><button id="reset" class="text-btn" title="恢复当前通道的默认设置"><i data-icon="reset"></i>重置</button></div>
     <form id="controls" autocomplete="off">
       <fieldset id="fit-fields">
@@ -86,6 +103,7 @@
       <span id="area-text" hidden></span>
       <div class="grow"></div>
       <button class="text-btn" id="compare" title="选择外部数值 TIFF 进行逐像素比较"><i data-icon="compare"></i>参考图对照</button>
+      <button class="text-btn" id="view-range" title="用原生像素输入 X/Y 显示范围"><i data-icon="area"></i>显示范围</button>
       <div class="toolbar-divider"></div>
       <div class="zoom-buttons">
         <button class="icon-btn" id="zoom-out" title="缩小" aria-label="缩小"><i data-icon="minus"></i></button>
@@ -98,8 +116,9 @@
       <div class="maps">
         <section class="panel map-panel selected" data-slot="0">
           <div class="panel-head">
-            <div class="heading"><span class="signal teal"></span><h2>光强</h2><span class="unit" id="l-unit">counts</span></div>
+            <div class="heading"><span class="signal teal"></span><h2 id="l-title">光强</h2><span class="unit" id="l-unit">counts</span></div>
             <div class="grow"></div>
+            <button class="figure-btn icon-btn" title="图件设置与导出" aria-label="左图图件" data-slot="0"><i data-icon="picture"></i></button>
             <button class="color-btn" title="左图色标与归一化" data-slot="0"><i class="swatch"></i>色标<i data-icon="down"></i></button>
           </div>
           <div class="map-stage"><canvas id="map0" tabindex="0" aria-label="光强映射，点击可观察单点"></canvas></div>
@@ -109,6 +128,7 @@
           <div class="panel-head">
             <div class="heading"><span class="signal amber"></span><select id="layer" aria-label="右图数据图层"></select><span class="unit" id="r-unit"></span></div>
             <div class="grow"></div>
+            <button class="figure-btn icon-btn" title="图件设置与导出" aria-label="右图图件" data-slot="1"><i data-icon="picture"></i></button>
             <button class="color-btn" title="右图色标与归一化" data-slot="1"><i class="swatch"></i>色标<i data-icon="down"></i></button>
           </div>
           <div class="map-stage"><canvas id="map1" tabindex="0" aria-label="寿命或所选图层"></canvas>
@@ -121,7 +141,7 @@
         <section class="panel decay">
           <div class="panel-head">
             <h2>衰减曲线</h2><span class="unit muted" id="trace-desc">TRPL</span>
-            <div class="grow"></div><span class="legend"><i class="dot"></i>计数<i class="line"></i>拟合</span>
+            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend"><i class="dot"></i>计数<i class="line"></i>拟合</span>
             <div class="seg tiny" id="yscale" role="group" aria-label="纵轴标度"><button data-value="log" class="active">对数</button><button data-value="linear">线性</button></div>
           </div>
           <div class="chart-stage"><canvas id="trace" aria-label="荧光衰减曲线和计数残差，拖动选择拟合窗口"></canvas></div>
@@ -132,6 +152,7 @@
             <h2>直方图</h2>
             <div class="seg tiny" id="hist-source" role="group" aria-label="直方图来源"><button data-value="0" class="active">左图</button><button data-value="1">右图</button></div>
             <div class="grow"></div>
+            <button id="hist-settings" class="icon-btn" title="设置直方图的绘制范围和归一化" aria-label="直方图设置"><i data-icon="sliders"></i></button>
             <select id="hist-bins" aria-label="直方图区间数"><option value="16">16 组</option><option value="32">32 组</option><option value="64" selected>64 组</option><option value="128">128 组</option><option value="256">256 组</option></select>
           </div>
           <div class="chart-stage"><canvas id="hist" aria-label="所选图层的全图数值分布"></canvas></div>
@@ -146,11 +167,11 @@
   <div class="grow"></div><span id="hint">单击地图选点 · 拖动曲线设置区间</span>
   <button id="help" class="text-btn"><i data-icon="help"></i>使用提示</button>
 </footer>
-<div class="drop-cover" id="drop" hidden><div><i data-icon="folder"></i><b>松开以打开数据</b><span>主文件及可选的同名 .set</span></div></div>
+<div class="drop-cover" id="drop" hidden><div><i data-icon="folder"></i><b>松开以打开数据</b><span>原始数据及可选同名 .set，或单页数值 TIFF</span></div></div>
 <div id="tooltip" role="tooltip" hidden></div>
 <div id="toast" role="status" hidden></div>
 <div id="blocker"><img src="/mark.svg" alt=""><span>正在启动工作台…</span></div>
-<input type="file" id="files" multiple accept=".iss-tdflim,.tdflim,.set" hidden>
+<input type="file" id="files" multiple accept=".iss-tdflim,.tdflim,.set,.tif,.tiff" hidden>
 <input type="file" id="ref-file" accept=".tif,.tiff" hidden>
 <dialog id="dialog">
   <div class="d-head"><h2 id="d-title"></h2><button id="d-close" class="icon-btn" aria-label="关闭"><i data-icon="close"></i></button></div>

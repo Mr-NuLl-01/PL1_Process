@@ -27,24 +27,73 @@ def write_trace(path, trace, dt):
     group. Only its first row bears the group data. Blank means not applicable.
     """
     cfg = trace["settings"]
+    k = cfg["components"]
     with Path(path).open("w", encoding="utf-8-sig", newline="") as out:
         csv_out = csv.writer(out)
         csv_out.writerow(["native_bin", "time_ns", "raw_counts", "group_first",
                           "group_stop_exclusive", "group_time_ns", "observed_counts",
-                          "model_counts", "residual_counts"])
+                          "model_counts", "residual_counts", "native_model_counts",
+                          "native_residual_counts", "native_background_counts",
+                          *[f"native_component_{i+1}_counts" for i in range(k)],
+                          *[f"group_component_{i+1}_counts" for i in range(k)]])
         for i, count in enumerate(trace["raw"]):
             group = [""] * 6
+            parts = [""] * k
             if cfg["start"] <= i < cfg["stop"] and (i - cfg["start"]) % cfg["rebin"] == 0:
                 j = (i - cfg["start"]) // cfg["rebin"]
                 group = [i, min(i + cfg["rebin"], cfg["stop"]), trace["time"][j],
                          trace["obs"][j], trace["model"][j], trace["residual"][j]]
-            csv_out.writerow([i, i * dt, count] + group)
+                parts = [trace["components"][c][j] for c in range(k)]
+            native = trace["native_model"][i]
+            native_residual = "" if native is None else count - native
+            background = "" if native is None else trace["values"]["background"]
+            csv_out.writerow([i, i * dt, count, *group, native, native_residual, background,
+                              *[trace["native_components"][c][i] for c in range(k)], *parts])
+
+
+def write_point_table(path, trace):
+    """Portable key/value parameter table tied to the exact trace source."""
+    with Path(path).open("w", encoding="utf-8-sig", newline="") as stream:
+        out = csv.writer(stream)
+        out.writerow(["parameter", "value", "unit", "definition"])
+        out.writerow(["source", trace["source"], "", "map = stored whole-image pixel; live = point fit"])
+        out.writerow(["x", trace["center"][0], "pixels", "zero-based X"])
+        out.writerow(["y", trace["center"][1], "pixels", "zero-based Y"])
+        out.writerow(["support", " ".join(map(str, trace["bounds"])), "pixels", "inclusive x0 y0 x1 y1"])
+        out.writerow(["backend", trace["backend"], "", "map backend or independent fit backend"])
+        out.writerow(["total_counts", trace["total"], "counts", "all native bins"])
+        out.writerow(["reason", trace["reason"], "", "fit status explanation"])
+        for k, v in trace["settings"].items():
+            out.writerow(["settings." + k, v, {"dt_ns": "ns", "start": "bin",
+                          "stop": "bin", "rebin": "bin", "background": "counts/pixel/bin",
+                          "tau_min_ns": "ns", "tau_max_ns": "ns"}.get(k, ""), "stop is exclusive" if k == "stop" else ""])
+        for key, value in trace["values"].items():
+            m = metric(key)
+            out.writerow([key, value, m["units"], m["title"]])
+    return Path(path)
+
+
+def write_point_zip(path, work, trace):
+    """Curve and parameter table together, with provenance and a digest."""
+    with tempfile.TemporaryDirectory(prefix="pl1-trace-") as tmp:
+        stage = Path(tmp)
+        write_trace(stage / "trace.csv", trace, work.dataset.bin_ns)
+        write_point_table(stage / "parameters.csv", trace)
+        _json(stage / "trace.json", {k: trace[k] for k in ("source", "center", "bounds",
+              "settings", "backend", "values", "reason", "note", "total")})
+        files = sorted(stage.iterdir())
+        sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            for p in files:
+                out.write(p, p.name)
+            out.writestr("SHA256SUMS.txt", sums)
+    return path
 
 
 def mapped_file(analysis, destination, key, values, view=None):
     """vmin/vmax and palette only affect PNG, never numerical values."""
     view = view or {}
-    meta = metric(key)
+    meta = analysis.metric(key)
     normalized = bool(view.get("normalized", False))
     if not normalized and not key.startswith("delta__"):
         bounds = {"status": (0, max(fit.STATUS)), "valid": (0, 1),
@@ -67,13 +116,15 @@ def _record(analysis, run, arrays, display):
     record = {
         "software": "PL1 Process", "version": __version__,
         "channel_index_0based": analysis.channel,
-        "channel_label": analysis.dataset.channel_names[analysis.channel],
-        "shape_yxt": list(analysis.counts.shape),
+        "channel_label": analysis.describe()["channels"][analysis.channel],
+        "source_kind": "tdflim" if analysis.has_trace else "tiff",
+        "shape_yxt": list(analysis.counts.shape) if analysis.has_trace else None,
+        "shape_yx": [analysis.height, analysis.width],
         "axis": "rows Y from top, columns X from left, zero-based. Gate [start,stop) in native bins.",
         "source": {k: meta.get(k) for k in (
             "synthetic", "file_version", "channel_ids", "series", "series_count",
-            "bin_ns", "tac_ns", "active_bins", "pixel_size_um", "bounds_um", "warnings")},
-        "arrays": {k: metric(k) for k in arrays},
+            "bin_ns", "tac_ns", "active_bins", "pixel_size_um", "bounds_um", "warnings", "acquisition")},
+        "arrays": {k: analysis.metric(k) for k in arrays},
         "display_png_only": display, "status_codes": fit.STATUS,
         "readme": ("TIFF=float32, CSV=unscaled numeric matrix; raw intensity includes all bins. "
                    "Invalid lifetime is NaN, not zero. PNG may be normalized or clipped for viewing. "
@@ -122,8 +173,9 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
         metadata["reference_comparison"] = comparison
     if trace:
         write_trace(dest / "trace.csv", trace, analysis.dataset.bin_ns)
+        write_point_table(dest / "trace_parameters.csv", trace)
         metadata["trace"] = {k: trace[k] for k in (
-            "bounds", "total", "values", "settings", "backend", "reason", "note")}
+            "source", "center", "bounds", "total", "values", "settings", "backend", "reason", "note")}
     _json(dest / "analysis.json", metadata)
     with (dest / "SHA256SUMS.txt").open("w", encoding="ascii") as manifest:
         for file in sorted(dest.iterdir()):

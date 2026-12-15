@@ -7,6 +7,8 @@ Use --executable path/to/PL1_Process.exe to smoke-test a frozen bundle.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import hashlib
 import json
 from pathlib import Path
@@ -187,10 +189,121 @@ def exercise(page, temp, screens):
             assert hashlib.sha256(bundle.read(name)).hexdigest() == expected
         with bundle.open("intensity.csv") as source:
             np.testing.assert_array_equal(np.loadtxt(source, delimiter=","), load_dataset(raw).intensity(1))
+    exercise_v2(page,temp,screens)
     page.click("#settings")
     page.click("#quit")
     page.click("#exit")
     page.wait_for_selector("#blocker", state="visible")
+
+
+def exercise_v2(page, temp, screens):
+    def screenshot(name):
+        if screens:
+            page.mouse.move(0,0)
+            page.screenshot(path=screens / (name+".png"))
+
+    # A click on a fitted layer obtains the immutable map snapshot, even
+    # while a changed live threshold marks the old color layer as stale.
+    page.fill("#min-counts","100000")
+    page.locator("#min-counts").press("Tab")
+    page.wait_for_function("() => document.querySelector('#run-note').textContent.includes('新参数')")
+    with page.expect_response("**/api/point") as old:
+        page.click("#map1",position={"x":275,"y":150})
+    trace = old.value.json()
+    assert trace["source"]=="map" and trace["settings"]["min_counts"]==50
+    page.wait_for_function("() => document.querySelector('#trace-desc').textContent.includes('整图原结果')")
+    zipped=download(page,temp,"trace_bundle",1)
+    with zipfile.ZipFile(zipped) as z:
+        assert json.loads(z.read("trace.json"))["source"]=="map"
+        assert set(z.namelist())=={"parameters.csv","trace.csv","trace.json","SHA256SUMS.txt"}
+    page.fill("#min-counts","50")
+    page.locator("#min-counts").press("Tab")
+    page.wait_for_function("() => !document.querySelector('#run-note').textContent.includes('新参数')")
+
+    page.click("#view-range")
+    page.fill("#viewport-x0","8")
+    page.fill("#viewport-x1","67")
+    page.fill("#viewport-y0","7")
+    page.fill("#viewport-y1","55")
+    page.click("#view-apply")
+    assert "attention" in page.get_attribute("#view-range","class")
+
+    page.click('#hist-source [data-value="1"]')
+    page.click("#hist-settings")
+    page.select_option("#hist-xmode","normalized")
+    page.select_option("#hist-ymode","density")
+    page.check("#hist-manual")
+    page.fill("#hist-xmin","0.25")
+    page.fill("#hist-xmax","0.75")
+    page.fill("#hist-ymax","4")
+    page.click("#hist-apply")
+    page.wait_for_selector("#dialog",state="hidden")
+    with download(page,temp,"hist",1).open(encoding="utf-8-sig") as f:
+        hist=list(csv.DictReader(f))
+    assert float(hist[0]["left"])==0.25 and float(hist[-1]["right"])==0.75
+    assert hist[0]["x_normalized"]=="True"
+    assert abs(1-sum(float(r["display_height"])*(float(r["right"])-float(r["left"])) for r in hist))<1e-12
+    assert "Probability density" in download(page,temp,"hist_svg",1).read_text(encoding="utf-8")
+
+    page.click('.figure-btn[data-slot="1"]')
+    page.fill("#fig-title","Synthetic lifetime field")
+    page.fill("#fig-label","Lifetime (ns)")
+    page.uncheck("#fig-axes")
+    page.check("#fig-crop")
+    page.click("#fig-current")
+    assert page.input_value("#fig-x0")=="8" and page.input_value("#fig-y1")=="55"
+    page.select_option("#fig-cal","scan")
+    page.fill("#fig-dx","40");page.fill("#fig-dy","32");page.fill("#fig-scale","5")
+    page.select_option("#fig-mode","pair")
+    page.click("#fig-show")
+    page.locator("#fig-proof").wait_for(state="visible")
+    page.wait_for_function("() => document.querySelector('#fig-proof').naturalWidth > 100")
+    screenshot("06-figure-preview")
+    with page.expect_download() as d:
+        page.click("#fig-svg")
+    path=temp/d.value.suggested_filename;d.value.save_as(path)
+    with zipfile.ZipFile(path) as z:
+        plain, scaled=(z.read(n).decode("utf-8") for n in z.namelist())
+    assert "Synthetic lifetime field" in plain and 'id="scale-bar"' not in plain
+    assert 'id="scale-bar"' in scaled and "5 µm" in scaled
+
+    page.click("#experiment-menu")
+    page.click("#exp-phasor")
+    page.wait_for_selector("#ph-stage",state="visible")
+    assert "5,120" in page.inner_text("#ph-count")
+    screenshot("07-phasor")
+    with page.expect_download() as d:
+        page.click("#ph-csv")
+    path=temp/d.value.suggested_filename;d.value.save_as(path)
+    assert len(path.read_text(encoding="utf-8-sig").splitlines())>=5121
+    page.click("#d-close")
+
+    page.click("#experiment-menu");page.click("#exp-ffs")
+    page.click("#ffs-demo")
+    page.wait_for_selector("#ffs-output",state="visible")
+    assert "合成演示" in page.inner_text("#ffs-info")
+    screenshot("08-ffs")
+    page.click("#d-close")
+
+    a=np.arange(63*41,dtype=np.float32).reshape(41,63)/521
+    a[20,14]=np.nan
+    src=temp/"synthetic lifetime.tif"
+    Image.fromarray(a).save(src)
+    page.click("#file-menu");page.click("#file-open")
+    with page.expect_file_chooser() as chooser:
+        page.click("#choose")
+    chooser.value.set_files(src)
+    page.select_option("#tiff-kind","lifetime")
+    page.click("#tiff-open")
+    page.wait_for_selector("#tiff-controls",state="visible")
+    page.wait_for_function("() => !document.querySelector('#blocker').offsetWidth")
+    assert page.is_hidden("#fit-map") and page.is_hidden("#trace")
+    screenshot("09-tiff")
+    saved=download(page,temp,"csv",0)
+    np.testing.assert_array_equal(np.loadtxt(saved,delimiter=","),a)
+    page.click("#experiment-menu")
+    assert page.is_disabled("#exp-phasor")
+    page.click("#d-close")
 
 
 def run(options):
@@ -221,7 +334,8 @@ def run(options):
                     assert not errors and not outgoing, (errors, outgoing)
                     assert app.wait(timeout=10) == 0
                     print(f"Chromium {browser.version}: linked maps / point / ROI / gate / channels / "
-                          "cancel / 6 export modes / reference / no external page requests: PASS")
+                          "cancel / reference / TIFF-only mode / calibrated PNG+SVG / distributions / "
+                          "map snapshot / phasor / FFS / no external page requests: PASS")
                 finally:
                     browser.close()
         finally:

@@ -420,12 +420,24 @@ def fit_map(
 
 
 def fit_trace(y, cfg: FitConfig) -> PointResult:
-    """Single trace, with observed/model counts in the selected rebinned window."""
+    """Fit one trace, then evaluate the same snapshot model used on a map."""
     y = np.asarray(y)
     if y.ndim != 1:
         raise ValueError("单点拟合需要一维时间直方图")
     res = fit_map(y, cfg)
     values = {key: value.item() for key, value in res.maps.items()}
+    return replay_trace(y, cfg, values, res.backend, res.note)
+
+
+def replay_trace(y, cfg: FitConfig, values: dict, backend: str, note: str = "") -> PointResult:
+    """Evaluate stored fit parameters against their original ADC curve.
+
+    No new model search, fitting or source selection occurs here. The caller
+    supplies the exact same gate, aggregation and snapshot as the map.
+    """
+    y = np.asarray(y)
+    if y.ndim != 1:
+        raise ValueError("曲线重建需要一维时间直方图")
     grid = _grid(cfg, len(y))
     time_ns = cfg.dt_ns * (grid.centers + cfg.start)
     observed = _bin(y, grid, cfg)
@@ -435,4 +447,22 @@ def fit_trace(y, cfg: FitConfig) -> PointResult:
         if cfg.background is None:
             pars.append(values["background"])
         fitted = _model(np, np.log([pars]), grid.left, grid.widths, cfg)[0]
-    return PointResult(values, time_ns, observed, fitted, observed - fitted, res.backend, res.note)
+    return PointResult(values, time_ns, observed, fitted, observed - fitted, backend, note)
+
+
+def trace_components(n_bins: int, cfg: FitConfig, values: dict):
+    """Native and rebinned model predictions, NaN where not estimated."""
+    grid = _grid(cfg, n_bins)
+    k = cfg.components
+    native = np.full((k, n_bins), np.nan)
+    grouped = np.full((k, len(grid.left)), np.nan)
+    model = np.full(n_bins, np.nan)
+    if values["valid"]:
+        a = np.asarray([values[f"amp_{i+1}"] for i in range(k)])
+        tau = np.asarray([values[f"tau_{i+1}"] for i in range(k)])
+        rel_time = cfg.dt_ns * np.arange(grid.n)
+        tail = a[:, None] * np.exp(-rel_time / tau[:, None])
+        native[:, cfg.start:grid.stop] = tail
+        model[cfg.start:grid.stop] = tail.sum(axis=0) + values["background"]
+        grouped = np.add.reduceat(tail, grid.left, axis=1)
+    return native, grouped, model

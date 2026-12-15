@@ -103,10 +103,11 @@ export function drawMap(canvas, m, state, clipROI=null) {
   const [dx,dy]=meta.pixel_size_um||[1,1];
   const {vmin:lo,vmax:hi}=m.view;
   const zoom=state.zoom;
-  const countX=Math.max(1,Math.ceil(nx/zoom)), countY=Math.max(1,Math.ceil(ny/zoom));
+  const [vx,vy,vx1,vy1]=state.viewport||[0,0,nx-1,ny-1];
+  const countX=Math.max(1,Math.ceil((vx1-vx+1)/zoom)), countY=Math.max(1,Math.ceil((vy1-vy+1)/zoom));
   const cx=state.focus?.x??x, cy=state.focus?.y??y;
-  const sx=clamp(Math.round(cx-(countX-1)/2),0,nx-countX);
-  const sy=clamp(Math.round(cy-(countY-1)/2),0,ny-countY);
+  const sx=clamp(Math.round(cx-(countX-1)/2),vx,vx1-countX+1);
+  const sy=clamp(Math.round(cy-(countY-1)/2),vy,vy1-countY+1);
   const scale=Math.max(.01,Math.min((w-119)/(countX*dx),(h-36)/(countY*dy)));
   const pw=Math.max(1,Math.floor(countX*dx*scale));
   const ph=Math.max(1,Math.floor(countY*dy*scale));
@@ -268,6 +269,15 @@ export function drawTrace(canvas,state,dragWindow=null) {
   };
   drawPoints(pre.t,pre.v,'#9eabc5');drawPoints(post.t,post.v,'#9eabc5');
   drawPoints(trace.time,trace.obs,measurement);
+  if(trace.components?.length>1){
+    const colors=['#397a91','#8458ba','#399861'];
+    c.save();c.setLineDash([3,3]);
+    trace.components.forEach((values,i)=>{
+      const visible=values.map(v=>logarithmic&&v<.1?null:v);
+      curveLine(c,trace.time,visible,xf,yf,colors[i],1.1);
+    });
+    c.restore();
+  }
   curveLine(c,trace.time,trace.model,xf,yf,model,2);
   let range=0;for(const v of trace.residual)if(Number.isFinite(v))range=Math.max(range,Math.abs(v));
   const rf=v=>residualY-v/(range||1)*(bottom-rt)*.47;
@@ -277,6 +287,7 @@ export function drawTrace(canvas,state,dragWindow=null) {
   }
   for(const x of [left,right]) {
     c.save();c.setLineDash([4,3]);line(c,x,top,x,bottom,'#788adb',1.2);c.restore();
+    if(trace.source==='map')continue;
     c.fillStyle='#5369db'; c.beginPath(); c.moveTo(x-4,top-5);
     c.lineTo(x+4,top-5);c.lineTo(x+4,top);c.lineTo(x,top+4);c.lineTo(x-4,top);
     c.closePath();c.fill();
@@ -284,37 +295,44 @@ export function drawTrace(canvas,state,dragWindow=null) {
   return {l,r,top,bottom,left,right,pre,post};
 }
 
-export function drawHistogram(canvas,m) {
+export function drawHistogram(canvas,m,hist=null) {
   const {c,w,h}=canvas2d(canvas);
   if(!m||w<130||h<70)return null;
-  const hist=m.histogram;
-  if(!hist.n){txt(c,'没有有效像素',w/2,h/2,'center');return null;}
-  const {counts,edges}=hist;
-  const peak=niceTop(maxFinite(counts));
-  const l=42,r=w-23,top=14,bottom=h-24, unit=(r-l)/counts.length;
+  hist=hist||m.histogram;
+  if(!hist.n){txt(c,'当前范围没有有效像素',w/2,h/2,'center');return null;}
+  const {counts,edges}=hist, values=hist.values||counts;
+  const peak=hist.ymax||niceTop(maxFinite(values));
+  const l=45,r=w-23,top=14,bottom=h-24, unit=(r-l)/counts.length;
   const {vmin:lo,vmax:hi}=m.view;
   const min=edges[0],max=edges.at(-1);
   const xf=v=>l+(r-l)*(v-min)/(max-min);
   for(let i=0;i<=3;i++){
     const t=peak*i/3,y=bottom-(bottom-top)*i/3;
-    txt(c,num(Math.round(t),4),l-8,y,'right');
+    txt(c,num(hist.ymode&&hist.ymode!=='count'?t:Math.round(t),4),l-8,y,'right');
     line(c,l,y,r,y,grid);
   }
+  const convert=(v)=>{
+    const a=hist.source_min,b=hist.source_max;
+    if(hist.normalized==null||m.normalized===hist.normalized||!Number.isFinite(b-a))return v;
+    if(hist.normalized)return a+(b-a)*v; // hist normalized -> map original
+    return a===b?0:(v-a)/(b-a);
+  };
+  c.save();c.beginPath();c.rect(l,top,r-l,bottom-top);c.clip();
   for(let i=0;i<counts.length;i++) {
     const center=(edges[i]+edges[i+1])/2;
-    const value=isCategory(m.key)?Math.round(center):center;
-    const height=(bottom-top)*counts[i]/peak;
+    const value=isCategory(m.key)?Math.round(center):convert(center);
+    const height=(bottom-top)*values[i]/peak;
     if(!height)continue;
     c.fillStyle=rgb(m.lut[colorIndex(value,lo,hi)]);
     c.fillRect(l+i*unit,bottom-Math.max(.8,height),Math.max(.5,unit-(unit>=3?.75:.1)),Math.max(.8,height));
   }
+  const median=xf(hist.median);
+  c.setLineDash([3,3]); line(c,median,top,median,bottom,'#3e4b62',1.1);c.restore();
   line(c,l,bottom,r,bottom,axis);
   const ticks=w<330?3:4;
   for(let i=0;i<=ticks;i++){
     const v=min+(max-min)*i/ticks;
     txt(c,num(v,3),xf(v),bottom+14,'center');
   }
-  const median=xf(hist.median);
-  c.save(); c.setLineDash([3,3]); line(c,median,top,median,bottom,'#3e4b62',1.1); c.restore();
   return {l,r,top,bottom,unit};
 }

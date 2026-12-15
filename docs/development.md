@@ -1,4 +1,4 @@
-# PL1 Process 1.0 · 开发与复现
+# PL1 Process 2.0 · 开发与复现
 
 ## 开发环境
 
@@ -22,7 +22,12 @@ py -3.12 -m venv .venv
 | `examples.py` | `make_examples(directory)`：从解析光场和噪声模型生成原生 v1、SET 与已知真值；不读取测量。 |
 | `fit.py` | 无状态的 `fit_trace` / `fit_map`。每条记录最后一维是时间。NumPy/CuPy 使用同一双精度求解流程；参数与统计量见[拟合原理](fitting.md)。 |
 | `analysis.py` | `Analysis` 对应一个数据集、一个通道。`Settings` 冻结参数，`MapRun` 绑定结果与设置。实施窗口、邻域总和、选区和逐分量占比；不更改原始强度。 |
-| `exports.py` | 统计与色表、原值或归一化的 TIFF/CSV/PNG、直方图、全窗时间矩和相量。 |
+| `exports.py` | 原值或归一化的 TIFF/CSV、基础 PNG、色表、全窗时间矩和 G/S。 |
+| `tiff.py` | `read_plane(path, kind)` / `open_source`：只接受左上方向单页单通道标量图；无拟合时间轴。 |
+| `distribution.py` | `distribution(values, spec)`：独立的值域、频数、概率及密度；报告未计入像素。 |
+| `figures.py` | SVG 与 PNG 同一几何坐标、裁切、标尺、图层分组及可编辑文字。 |
+| `acquisition.py` | SET 数值来源、明确支持的 XY/XYt、后续逻辑轴接口；不改变读取和时间道。 |
+| `phasor.py` / `ffs.py` | 两类各自独立的实验性分析：[FLIM](Phasor.md) / [FFS](ffs.md)。 |
 | `reference.py` | 同尺寸单页 TIFF 的逐像素数值比较。不重采样、不尝试方向组合、不优化拟合参数。 |
 | `results.py` | GUI/CLI 共用。曲线按原生道输出，地图按 Y×X 输出，完整包生成 `analysis.json` 和逐文件 SHA-256。 |
 | `workspace.py` | 管理导入、拟合任务、内存状态与版本。文件/通道/时刻变更提高 epoch；已完成的图层变更提高 rev。计算采用单一后台任务，不向用户发布部分地图。 |
@@ -55,8 +60,8 @@ with TemporaryDirectory() as tmp:
         **scan.defaults, "start": 31, "stop": 256,
         "components": 2, "backend": "cpu", "radius": 0, "rebin": 1,
     })
-    point = scan.point({"x": 40, "y": 32}, cfg)
     run = scan.run(cfg)
+    point = scan.map_point({"x": 40, "y": 32}, run) # 回放已完成的同一像素
     maps = run.result.maps
     with np.load(dual.with_suffix(".truth.npz")) as truth:
         target = truth["tau_alpha_ns"][1]
@@ -65,6 +70,8 @@ with TemporaryDirectory() as tmp:
     write_results(base / "result", scan, run, trace=point,
                   extra=scan.experimental(), figures=["intensity", "tau_amp", "status"])
 ```
+
+`Analysis.point(point, settings)` 会拟合新的点/选区；`Analysis.map_point(point, run)` 使用该次整图已提交的 A、τ、背景与设置直接重建曲线，不调用求解器。后者不接受任意 ROI，也不受随后改变的界面参数影响。用于同一曲线的分量、总模型、残差和有效状态均可逐道核对。
 
 低层 `fit_map(data, cfg, progress=None, cancel=None)` 接受任意前导维，进度回调为 `progress(已处理曲线数,总曲线数)`，取消回调返回真时抛出 `FitCancelled`。地图输出恢复原前导维度。低层 `FitConfig.background` 指传入曲线每原始道的总背景；`Analysis` 的固定背景输入则按每像素每原始道定义，自动乘以真实邻域面积。
 
@@ -76,20 +83,25 @@ python -m pl1 examples -o out/examples
 python -m pl1 inspect out/examples/Mosaic_dual.iss-tdflim --channel 2
 python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --series 1 --backend cpu --components 2 --start 31 --stop 256 --res 256 --min-counts 50 --radius 0 --point 40 32 -o out/ch2
 python -m pl1 run out/examples/Mosaic_dual.iss-tdflim --channel 2 --start 31 --components 2 --reference out/ch2/tau_amp.tif --reference-key tau_amp -o out/check
+python -m pl1 convert out/ch2/tau_int.tif --tiff-kind lifetime --scale-um 5 --color 2 6 -o out/lifetime.svg
+python -m pl1 convert out/ch2/intensity.tif --histogram --hist-height probability --normalize -o out/intensity_hist.csv
 ```
 
 `run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 默认开始位置按本次 rebin 和峰位计算；GUI 手动改 Res 仍保留正在观察的区间，点「取峰后」可重新定位。
 
 ## 本机桥接与状态一致性
 
-首次从随机本机端口的临时地址打开。静态 GET 只允许五个内置资源。客户端将地址片段中的会话标识保存到当前标签页的 `sessionStorage` 后移除地址片段；POST 必须附相应的 `X-PL-Session`。工作台不提供目录枚举、任意本地路径读取、网络转发或远程共享功能。
+首次从随机本机端口的临时地址打开。静态 GET 只允许八个内置资源。客户端将地址片段中的会话标识保存到当前标签页的 `sessionStorage` 后移除地址片段；POST 必须附相应的 `X-PL-Session`。工作台不提供目录枚举、任意本地路径读取、网络转发或远程共享功能。
 
 - `startup` 返回版本、后端自检、色表、状态码和工作区；`info` 仅返回工作区。
 - `upload` 以主文件在前、可选 SET 在后的本机二进制流发送，`X-PL-Set-Length` 声明尾部 SET 长度，`X-PL-Name` 仅提供编码后的显示名称；写临时目录时用固定名称。`demo` 按 0/1 选择示例，`select` 切换通道或时刻。失败不替换成功载入的数据。
-- `point` 接受选点、可选 ROI 与参数。`run` 返回任务号，`progress` 查询，`cancel` 发出协作取消信号。仅完全成功的结果可替换此前图层。旧版本请求返回 409，需刷新。
+- `tiff` 接受 ≤128 MiB TIFF，`X-PL-Name` 仅显示而不用于构造路径，`X-PL-Kind` 声明 `intensity`、`lifetime` 或 `generic`。原始路径、任意服务器文件地址都不是输入。
+- `point` 接受选点、可选 ROI 与参数。`trace_source=map` 必须匹配 epoch、rev 并使用已提交地图，`trace_source=live` 才使用传入的拟合设置。`run` 返回任务号，`progress` 查询，`cancel` 发出协作取消信号。仅完全成功的结果可替换此前图层。旧版本请求返回 409，需刷新。
 - `image` 返回小端 float64 的 base64 数值、形状、直方图和单位。单独的 NaN 保留在浮点缓冲；JSON 中无效统计量以 null 表示。`experimental` 增删实验图层。
 - `reference` 以二进制发送不超过 128 MiB 的 TIFF，`X-PL-Spec` 指定版本与比较对象；`clear-reference` 释放它。比较指标可在 `analysis.json` 内复核。
-- `export` 接受已存在的字段名、显示设置、分析参数和导出类型；目录名由程序生成。`ping` 供空闲判断，`quit` 主动退出。
+- `histogram` 接受列数、X 数据域模式、范围与 Y 表达方式；色标本身不改变计数。
+- `phasor` 只在已打开原始曲线时接受显式物理参数；`ffs` 接收独立、明确格式的 ≤64 MiB 数据，仅使用原始时序。两接口不修改当前拟合。
+- `export` 接受现有字段、显示设置、分析参数和导出类型；目标文件名和目录由程序生成。选择整图像素时可单独导出 `trace`、`parameters` 或 `trace_bundle`；图件另有独立的色标、标定和裁切参数。`ping` 供空闲判断，`quit` 主动退出。
 
 所有动作路径均以 `/api/` 开头。本接口是本地 UI 的内部实现，不作为远程服务暴露。第三方批处理应优先使用 CLI 或 Python 接口。
 
@@ -106,7 +118,7 @@ python -m playwright install chromium
 python scripts/gui_smoke.py --screenshots out/gui
 ```
 
-`gui_smoke.py` 也可用 `--browser` 指向已安装的 Chrome/Edge，或用 `--executable` 指向冻结的 PL1 程序。它通过本机工作台真实导入合成原生文件，切换第二通道、手动拖动窗、框选、取消重算、校验归一化与数值 TIFF、导出六类文件、逐项核对 SHA-256，检查网页未请求外部资源。截图优先使用全新目录。测试不会读取项目目录以外的实验数据。
+`gui_smoke.py` 也可用 `--browser` 指向已安装的 Chrome/Edge，或用 `--executable` 指向冻结的 PL1 程序。它通过本机工作台真实导入合成原生文件，切换第二通道、手动拖动窗、框选、取消重算、校验归一化与数值 TIFF、导出结果、逐项核对 SHA-256，并以 2.0 面板测试 TIFF 静态工作区、严格原像素回放、密度直方图、校准双份图件、相量和 FFS；检查网页未请求外部资源。截图优先使用全新目录。测试不会读取项目目录以外的实验数据。
 
 合成数据的 CPU 验收以已知起点和同模型比较。原生分辨率下，`benchmark_fit.py` 要求每组有效率至少 99%，两种平均寿命的绝对相对误差中位数 ≤5%、P95 ≤20%。双后端比较另要求状态一致率 ≥99%，共同有效像素的两种平均寿命相对差 P99 ≤0.1%。这只衡量已有模型的数值实现，不代表仪器校准、真实材料准确度或 GPU 必然更快。没有 CUDA 的机器会跳过硬件一致性测试，其他测试照常执行。
 
@@ -122,7 +134,7 @@ python -m pytest -q
 python scripts/build_windows.py
 ```
 
-生成 `dist/PL1_Process/PL1_Process.exe`、`dist/PL1_Process_Windows_x64.zip` 及 SHA-256 文本。整个文件夹共同构成应用。构建会先用独立程序运行 help、doctor、生成、inspect 和含点拟合的全图 CPU 分析，再加入两组合成数据、文档和许可说明，最后核对归档 CRC。已有构建不会被覆盖，再次运行用 `--output dist-next`。非 Windows 环境可额外运行 `--smoke-native` 验证本平台冻结逻辑，它不生成 Windows EXE。
+生成 `dist/PL1_Process/PL1_Process.exe`、`dist/PL1_Process_Windows_x64.zip` 及 SHA-256 文本。整个文件夹共同构成应用。构建先用独立程序运行 help、doctor、生成、inspect、含选点的全图 CPU 分析和 TIFF→SVG，再加入两组合成数据、文档/许可，最后核对归档 CRC。GitHub Windows 流程另用 Edge（缺失时用 Playwright Chromium）实测封装版工作台；浏览器测试工具不随应用分发。已有构建不会被覆盖，再次运行用 `--output dist-next`。非 Windows 环境可额外运行 `--smoke-native` 验证本平台冻结逻辑，它不生成 Windows EXE。
 
 ### B. 独立运行时离线包
 

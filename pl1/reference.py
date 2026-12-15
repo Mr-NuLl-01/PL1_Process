@@ -4,22 +4,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, UnidentifiedImageError
+from .tiff import read_plane
 
 
 def compare_reference(path: Path, key: str, source: np.ndarray):
     """Compare numerical planes on the intersection of their finite pixels."""
-    try:
-        with Image.open(path, formats=["TIFF"]) as image:
-            if image.mode not in ("L", "I", "I;16", "I;16B", "I;16L", "F") or image.n_frames != 1:
-                raise ValueError("请提供单页单通道的数值 TIFF；不使用彩色预览图。")
-            if image.size != source.shape[::-1]:
-                raise ValueError(f"参考图尺寸须为 {source.shape[1]} × {source.shape[0]}，不会自动缩放。")
-            if image.tag_v2.get(274, 1) != 1:
-                raise ValueError("参考 TIFF 需为左上原点，请先在原软件中确认方向。")
-            ref = np.asarray(image, dtype=float).copy()
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise ValueError("无法读取此 TIFF，请检查格式与完整性。") from exc
+    ref = read_plane(path).values
+    if ref.shape != source.shape:
+        raise ValueError(f"参考图尺寸须为 {source.shape[1]} × {source.shape[0]}，不会自动缩放。")
     valid = np.isfinite(ref) & np.isfinite(source)
     if not valid.any():
         raise ValueError("参考图和分析图没有共同有效像素。")

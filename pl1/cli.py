@@ -24,12 +24,35 @@ def arguments():
     gui = modes.add_parser("gui", help="打开本机工作台（默认）")
     gui.add_argument("path", type=Path, nargs="?", help="打开数据文件或在工作台内选择数据")
     gui.add_argument("--set", type=Path, dest="sidecar", help="配套 .set 文件")
+    gui.add_argument("--tiff-kind", choices=("intensity", "lifetime", "generic"), default="generic")
     gui.add_argument("--no-browser", action="store_true", help="只显示本机地址，不自动启动浏览器")
     gui.add_argument("--port", type=int, default=0, help="仅监听 127.0.0.1，默认随机端口")
     demo = modes.add_parser("examples", help="生成两组原生格式合成数据及真值")
     demo.add_argument("-o", "--output", type=Path, required=True, help="示例输出目录")
     info = modes.add_parser("inspect", help="检查结构、时间轴与光子统计，不拟合")
     _source(info)
+    info.add_argument("--tiff-kind", choices=("intensity", "lifetime", "generic"), default="generic")
+    convert = modes.add_parser("convert", help="将静态数值 TIFF 转换为 CSV / TIFF / PNG / SVG 或直方图")
+    convert.add_argument("path", type=Path)
+    convert.add_argument("-o", "--output", type=Path, required=True)
+    convert.add_argument("--tiff-kind", choices=("intensity", "lifetime", "generic"), default="generic")
+    convert.add_argument("--normalize", action="store_true", help="按完整有效图的极值归一化到 0–1")
+    convert.add_argument("--palette", help="显示用色板 ID")
+    convert.add_argument("--color", type=float, nargs=2, metavar=("MIN", "MAX"), help="显示色标范围")
+    convert.add_argument("--crop", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
+                         help="显示裁切，闭区间，仅 PNG/SVG")
+    convert.add_argument("--pitch-um", type=float, nargs=2, metavar=("DX", "DY"))
+    convert.add_argument("--scale-um", type=float, help="导出指定微米长度的标尺，仅 PNG/SVG")
+    convert.add_argument("--no-axes", action="store_true")
+    convert.add_argument("--no-colorbar", action="store_true")
+    convert.add_argument("--colorbar-only", action="store_true")
+    convert.add_argument("--title", default="")
+    convert.add_argument("--colorbar-title")
+    convert.add_argument("--dpi", type=int, default=300)
+    convert.add_argument("--histogram", action="store_true", help="导出直方图而非地图")
+    convert.add_argument("--hist-bins", type=int, default=64)
+    convert.add_argument("--hist-range", type=float, nargs=2, metavar=("MIN", "MAX"))
+    convert.add_argument("--hist-height", choices=("count", "probability", "density"), default="count")
     run = modes.add_parser("run", help="拟合一幅图，保存数值、图像与诊断")
     _source(run)
     run.add_argument("-o", "--output", type=Path, required=True, help="输出到空目录或新目录")
@@ -66,7 +89,7 @@ def _run(args):
         if not 0 <= args.port <= 65535:
             raise ValueError("端口范围 0–65535")
         from .server import start
-        start(args.path, args.sidecar, launch=not args.no_browser, port=args.port)
+        start(args.path, args.sidecar, launch=not args.no_browser, port=args.port, kind=args.tiff_kind)
         return 0
     if args.command == "examples":
         from .examples import make_examples
@@ -78,19 +101,71 @@ def _run(args):
         from .fit import cuda_status
         ok, msg = cuda_status()
         base = Path(__file__).parent / "static"
-        ready = all((base / n).is_file() for n in ("index.html", "style.css", "app.js", "plots.js", "mark.svg"))
+        ready = all((base / n).is_file() for n in ("index.html", "style.css", "app.js", "plots.js", "mark.svg",
+                                                    "phasor.js", "phasor.css", "ffs.js"))
         _print({"version": __version__, "python": sys.version.split()[0],
                 "numpy": numpy.__version__, "pillow": PIL.__version__,
                 "ui_ready": ready, "cuda": ok, "cuda_check": msg})
         return 0 if ready else 2
 
-    from .reader import load_dataset
+    from .tiff import open_source, read_plane, TiffAnalysis
+    if args.command == "convert":
+        from .workspace import _figure
+        from .distribution import distribution, export_distribution
+        from .results import mapped_file
+        import tempfile
+        if args.output.exists():
+            raise ValueError("请选择新的输出文件名，不覆盖现有文件。")
+        if args.crop is not None and args.output.suffix.lower() not in (".png", ".svg"):
+            raise ValueError("裁切只用于显示，导出的数值表保持原生网格。")
+        work = TiffAnalysis(read_plane(args.path, args.tiff_kind))
+        key, arr = next(iter(work.native.items()))
+        m = work.metric(key)
+        lo, hi = args.color or (None, None)
+        view = dict(normalized=args.normalize, cmap=args.palette or m["palette"], vmin=lo, vmax=hi)
+        fmt = args.output.suffix.lower()
+        if args.histogram:
+            d = distribution(arr, dict(bins=args.hist_bins, range=args.hist_range, ymode=args.hist_height),
+                             display_normalized=args.normalize, units=m["units"])
+            if fmt == ".csv":
+                export_distribution(args.output, d)
+            elif fmt in (".svg", ".png"):
+                from .figures import render_histogram
+                args.output.write_bytes(render_histogram(
+                    d, fmt=fmt[1:], title=args.title or m["title"], units=d["units"], dpi=args.dpi,
+                    cmap=view["cmap"], vmin=lo, vmax=hi,
+                    ylabel={"count": "Pixels", "probability": "Probability",
+                            "density": "Probability density"}[d["ymode"]]))
+            else:
+                raise ValueError("直方图请选择 CSV、PNG 或 SVG。")
+        elif fmt in (".tif", ".tiff", ".csv"):
+            mapped_file(work, args.output, key, arr, view)
+        elif fmt in (".png", ".svg"):
+            calibration = {"mode": "pitch", "values": args.pitch_um} if args.pitch_um else None
+            with tempfile.TemporaryDirectory(prefix="pl1-figure-") as tmp:
+                result = _figure(work, Path(tmp), "", key, arr, fmt[1:], view, dict(
+                    axes=not args.no_axes, colorbar=not args.no_colorbar,
+                    colorbar_title=args.colorbar_title, colorbar_only=args.colorbar_only,
+                    title=args.title, calibration=calibration, scale_bar=args.scale_um is not None,
+                    scale_um=args.scale_um, crop=args.crop, dpi=args.dpi))
+                args.output.write_bytes(result.read_bytes())
+        else:
+            raise ValueError("输出扩展名应为 CSV、TIFF、PNG 或 SVG。")
+        _print({"output": str(args.output), "shape_yx": [work.height, work.width], "source": "TIFF"})
+        return 0
+
     from .analysis import Analysis, make_settings
-    dataset = load_dataset(args.path, args.sidecar, series=args.series-1)
-    work = Analysis(dataset, args.channel-1)
+    work = open_source(args.path, args.sidecar, series=args.series-1, kind=getattr(args, "tiff_kind", "generic"))
+    if work.has_trace and args.channel != 1:
+        work = Analysis(work.dataset, args.channel-1)
+    elif not work.has_trace and args.channel != 1:
+        raise ValueError("单页数值 TIFF 只有一个通道。")
     if args.command == "inspect":
         _print(work.describe())
         return 0
+    if not work.has_trace:
+        raise ValueError("拟合需要 TDFlim；静态数值 TIFF 可以用 convert 处理。")
+    dataset = work.dataset
 
     from .results import write_results
     if args.output.exists() and (not args.output.is_dir() or any(args.output.iterdir())):
@@ -108,13 +183,13 @@ def _run(args):
         params["start"] = start if start < params["stop"] - 8 * params["rebin"] else (dataset.metadata.get('active_bins') or [0])[0]
     settings = make_settings(dataset, params)
     trace = None
-    if args.point is not None:
-        trace = work.point(dict(x=args.point[0], y=args.point[1]), settings)
 
     def progress(i, n):
         print(f"\r{100*i/n:5.1f}%  {i}/{n}", file=sys.stderr, end="", flush=True)
 
     result = work.run(settings, progress)
+    if args.point is not None:
+        trace = work.map_point(dict(x=args.point[0], y=args.point[1]), result)
     print(file=sys.stderr)
     extra = work.experimental() if args.experimental else None
     comparison = None
@@ -141,7 +216,7 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or (not argv[0].startswith("-") and Path(argv[0]).suffix.lower()
-                    in (".set", ".iss-tdflim", ".tdflim")):
+                    in (".set", ".iss-tdflim", ".tdflim", ".tif", ".tiff")):
         argv.insert(0, "gui")
     args = arguments().parse_args(argv)
     try:

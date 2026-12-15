@@ -82,3 +82,8 @@ with np.load(raw.with_suffix(".truth.npz"), allow_pickle=False) as truth:
 ```
 
 `python -m unittest discover -s tests -p test_reader.py -v` 只执行读取相关测试。测试独立构造小型非方形计数块，覆盖 v1/v2、通道顺序、跨块多时刻、CRC、截断、损坏 SET、时间轴和两个样例的真值回读。
+
+
+### 2.0 导入与扩展边界
+
+数值 TIFF 是单独的静态输入，不含逐像素计数随延迟的原始序列，不能还原寿命拟合。原始 TDFlim 继续按已验证的 XY 平面和逐时刻 XYt 读取。SET 白名单增加可核对的尺寸、回扫和边界设置、像素/宏时钟设置；单位不显式的 Core.xml 定时字段只展示标签和原值。其他逻辑轴、TTTR/SPC 兼容入口与未确认的记录布局见[采集与扩展](acquisition.md)，不根据轴名字猜测二进制顺序或隐式裁切。

@@ -123,3 +123,8 @@ python scripts/benchmark_fit.py --backend both --repeat 3
 - [Poisson 偏差与有限观测窗下的计数模型](https://www.frontiersin.org/journals/bioinformatics/articles/10.3389/fbinf.2021.740281/full)
 - [两类平均寿命与多指数成像](https://www.frontiersin.org/journals/physics/articles/10.3389/fphy.2020.576862/full)
 - [时间合并对衰减拟合与成像速度的影响](https://pmc.ncbi.nlm.nih.gov/articles/PMC4929649/)
+
+
+### 2.0：重复定位同一条曲线
+
+整图拟合结果中的像素可以从冻结的参数快照回放，包含窗口内各原生道、合并后的模型、每个指数分量、背景和残差。此操作不是由色彩图反推衰减，也不重新优化。独立单点、框选和归并邻域属于不同的拟合支持，结果允许不同。当前求解器针对 Poisson 尾段似然，不等同于未公开详细权重与 IRF 的原厂 Marquardt–Levenberg 输出；不得以两种软件的色图或平均数接近来认定逐点一致。

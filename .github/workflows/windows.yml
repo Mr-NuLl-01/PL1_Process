@@ -72,6 +72,25 @@ jobs:
           $archive = (Resolve-Path 'dist/PL1_Process_Windows_x64.zip').Path
           $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  PL1_Process_Windows_x64.zip" | Set-Content -Encoding ascii 'dist/SHA256SUMS.txt'
+      - name: Smoke-test the Windows workbench in a browser
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist/PL1_Process/PL1_Process.exe').Path
+          python -m pip install playwright
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the browser test dependency' }
+          $edge = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+            Where-Object { $_ } |
+            ForEach-Object { Join-Path $_ 'Microsoft/Edge/Application/msedge.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($edge) {
+            python scripts/gui_smoke.py --executable "$exe" --browser "$edge"
+          } else {
+            python -m playwright install chromium
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install the fallback browser' }
+            python scripts/gui_smoke.py --executable "$exe"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled workbench browser tests failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: PL1_Process_Windows_x64

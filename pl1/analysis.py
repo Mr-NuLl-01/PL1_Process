@@ -185,6 +185,9 @@ def _safe(value):
 # id -> (localized label, publication label, physical unit, default palette)
 _METRICS = {
     "intensity": ("总光子数", "Integrated intensity", "counts", "viridis"),
+    "tiff_intensity": ("TIFF · 光强", "Intensity", "a.u.", "viridis"),
+    "tiff_lifetime": ("TIFF · 寿命", "Lifetime", "ns", "inferno"),
+    "tiff_values": ("TIFF · 数值", "Numeric TIFF", "", "cividis"),
     "counts": ("窗口光子数", "Gated counts", "counts", "viridis"),
     "tau_amp": ("振幅加权寿命", "Amplitude-weighted lifetime", "ns", "inferno"),
     "tau_int": ("强度加权寿命", "Intensity-weighted lifetime", "ns", "inferno"),
@@ -220,8 +223,6 @@ def metric(key: str):
 
 
 def _fractions(values, n):
-    if n < 2:
-        return {}
     a = np.array([values[f"amp_{j}"] for j in range(1, n+1)], dtype=float)
     tau = np.array([values[f"tau_{j}"] for j in range(1, n+1)], dtype=float)
     f = a * tau
@@ -237,6 +238,9 @@ def _fractions(values, n):
 
 class Analysis:
     """All methods read a stable dataset. The caller controls publication of results."""
+
+    has_trace = True
+    metric = staticmethod(metric)
 
     def __init__(self, dataset: Dataset, channel: int = 0):
         self.dataset = dataset
@@ -264,7 +268,8 @@ class Analysis:
 
     def describe(self):
         return _safe(dict(
-            channel=self.channel, channels=self.dataset.channel_names, height=self.height,
+            source_kind="tdflim", has_trace=True, channel=self.channel,
+            channels=self.dataset.channel_names, height=self.height,
             width=self.width, n=self.n, dt=self.dataset.bin_ns, peak=self.peak,
             total=self.intensity.sum(dtype=np.uint64), meta=self.dataset.metadata,
             defaults=self.defaults, resolutions=self.resolutions,
@@ -284,40 +289,63 @@ class Analysis:
         return (_int(x0, 0, self.width-1, "左"), _int(y0, 0, self.height-1, "上"),
                 _int(x1, x0, self.width-1, "右"), _int(y1, y0, self.height-1, "下"))
 
-    def point(self, point, settings: Settings):
-        x0, y0, x1, y1 = self.selection(point, settings.radius)
+    def _point_input(self, point, settings: Settings):
+        x0, y0, x1, y1 = bounds = self.selection(point, settings.radius)
         raw = self.counts[y0:y1+1, x0:x1+1].sum(axis=(0, 1), dtype=np.float64)
         cfg = settings.fit
         if cfg.background is not None:
             cfg = replace(cfg, background=cfg.background * (x1 - x0 + 1) * (y1 - y0 + 1))
-        result = fit.fit_trace(raw, cfg)
+        return bounds, raw, cfg
+
+    def _pack_trace(self, result, bounds, raw, settings, cfg, source, point):
         values = {**result.values, **_fractions(result.values, settings.fit.components)}
+        native_parts, grouped_parts, native_model = fit.trace_components(len(raw), cfg, values)
         return _safe(dict(
-            raw=raw, bounds=[x0, y0, x1, y1], total=float(raw.sum()), values=values,
+            raw=raw, bounds=list(bounds), center=[int(point["x"]), int(point["y"])],
+            total=float(raw.sum()), values=values, source=source,
             time=result.time_ns, obs=result.observed, model=result.fitted, residual=result.residual,
+            native_model=native_model, native_components=native_parts, components=grouped_parts,
             backend=result.backend, note=result.note, settings=settings.dump(),
             reason=fit.STATUS.get(int(values["status"]), "未识别状态"),
         ))
+
+    def point(self, point, settings: Settings):
+        bounds, raw, cfg = self._point_input(point, settings)
+        result = fit.fit_trace(raw, cfg)
+        return self._pack_trace(result, bounds, raw, settings, cfg, "live", point)
+
+    def map_point(self, point, run: MapRun):
+        """Reconstruct a selected map pixel from the prior exact fit snapshot."""
+        if point.get("roi") is not None:
+            raise ValueError("整图结果只对应单个像素或该像素的拟合邻域，不适用于任意选区。")
+        x = _int(point["x"], 0, self.width-1, "X")
+        y = _int(point["y"], 0, self.height-1, "Y")
+        bounds, raw, cfg = self._point_input(point, run.settings)
+        values = {key: value[y, x].item() for key, value in run.result.maps.items()}
+        result = fit.replay_trace(raw, cfg, values, run.result.backend, run.result.note)
+        return self._pack_trace(result, bounds, raw, run.settings, cfg, "map", point)
 
     def run(self, settings: Settings, progress=None, cancel=None):
         start = time.perf_counter()
         result = _spatial_map(self.counts, settings, progress, cancel)
         _cancelled(cancel)
         result.maps.update(_fractions(result.maps, settings.fit.components))
+        for array in result.maps.values():
+            array.flags.writeable = False
         return MapRun(settings, result, time.perf_counter() - start)
 
     def experimental(self):
         return exports.derived_maps(self.dataset.time_ns + self.dataset.bin_ns / 2, self.counts)
 
 
-def map_payload(key, values, normalized=False, bins=64):
+def map_payload(key, values, normalized=False, bins=64, *, meta=None):
     """Send raw little-endian float64 values (including NaNs) to the offline UI."""
     bins = _int(bins, 4, 2048, "柱数")
     arr = exports.normalize_map(values) if normalized else np.asarray(values)
     hist = exports.histogram(arr, bins=bins)
     packed = np.ascontiguousarray(arr, dtype="<f8")
     return _safe(dict(
-        **metric(key), normalized=bool(normalized), shape=list(arr.shape), histogram=hist,
+        **(meta or metric(key)), normalized=bool(normalized), shape=list(arr.shape), histogram=hist,
         raw_histogram=exports.histogram(values, bins=bins) if normalized else None,
         data=base64.b64encode(memoryview(packed).cast("B")).decode("ascii"),
     ))

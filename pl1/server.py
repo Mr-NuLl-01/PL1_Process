@@ -23,7 +23,8 @@ from .workspace import Workspace, Outdated
 
 _STATIC = Path(__file__).resolve().parent / "static"
 _PUBLIC = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
-           "/plots.js": "plots.js", "/mark.svg": "mark.svg"}
+           "/plots.js": "plots.js", "/mark.svg": "mark.svg", "/ffs.js": "ffs.js",
+           "/phasor.js": "phasor.js", "/phasor.css": "phasor.css"}
 _MIME = {".zip": "application/zip", ".csv": "text/csv; charset=utf-8", ".tif": "image/tiff",
          ".png": "image/png", ".js": "text/javascript; charset=utf-8",
          ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -31,6 +32,7 @@ _MIME = {".zip": "application/zip", ".csv": "text/csv; charset=utf-8", ".tif": "
 _MAX_RAW = 2 << 30
 _MAX_SET = 8 << 20
 _MAX_REFERENCE = 128 << 20
+_MAX_FFS = 64 << 20
 _MAX_JSON = 128 << 10
 
 
@@ -162,6 +164,27 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("需要明确的消息长度。")
         if self.path == "/api/upload":
             return self._json(self._import_raw(n))
+        if self.path == "/api/tiff":
+            if not 0 < n <= _MAX_REFERENCE:
+                raise ValueError("数值 TIFF 上限为 128 MiB。")
+            label = unquote(self.headers.get("X-PL-Name", "map.tif"))
+            if (not label.lower().endswith((".tif", ".tiff"))
+                    or any(ord(c) < 32 or c in "/\\" for c in label) or len(label) > 255):
+                raise ValueError("请选择 .tif 或 .tiff 数值文件。")
+            kind = self.headers.get("X-PL-Kind", "generic")
+            with tempfile.TemporaryDirectory(prefix="tiff-", dir=work.temp) as dest:
+                path = Path(dest) / "result.tif"
+                _stream(self.rfile, path, n)
+                return self._json(work.open(path, label=label, kind=kind))
+        if self.path == "/api/ffs":
+            from . import ffs
+            if not 0 <= n <= _MAX_FFS:
+                raise ValueError("FFS 输入上限为 64 MiB。")
+            spec = json.loads(unquote(self.headers["X-PL-Spec"]))
+            payload = self.rfile.read(n)
+            if len(payload) != n:
+                raise ValueError("FFS 文件传输不完整。")
+            return self._json(ffs.analyze_bytes(payload, spec))
         if self.path == "/api/reference":
             if not 0 < n <= _MAX_REFERENCE:
                 raise ValueError("参考 TIFF 上限为 128 MiB。")
@@ -181,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/select": lambda: work.select(body),
             "/api/info": lambda: work.description(),
             "/api/image": lambda: work.image(body),
+            "/api/histogram": lambda: work.histogram(body),
+            "/api/phasor": lambda: work.phasor(body),
             "/api/point": lambda: work.point(body),
             "/api/run": lambda: work.launch(body),
             "/api/progress": lambda: work.progress(body),
@@ -246,9 +271,9 @@ def _launch(url):
         pass
 
 
-def start(initial=None, sidecar=None, *, launch=True, port=0):
+def start(initial=None, sidecar=None, *, launch=True, port=0, kind="generic"):
     with tempfile.TemporaryDirectory(prefix="PL1-") as folder:
-        work = Workspace(Path(folder), initial, sidecar)
+        work = Workspace(Path(folder), initial, sidecar, kind=kind)
         try:
             with Bridge(work, port, idle=1200 if launch else None) as bridge:
                 print("PL1 Process | 仅在本机处理。请勿共享以下临时地址。", flush=True)

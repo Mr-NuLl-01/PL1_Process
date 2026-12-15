@@ -18,6 +18,8 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
+from .acquisition import EXTRA_SET_PARAMS, acquisition_info
+
 _RAW = (".iss-tdflim", ".tdflim")
 _MAX_XML = 2 << 20
 _MAX_SETUP = 8 << 20
@@ -29,6 +31,7 @@ _PARAMS = {
     "SP_TAC_LH", "SP_IMG_X", "SP_IMG_Y", "SP_SCAN_X", "SP_SCAN_Y",
     "SP_IMG_RX", "SP_IMG_RY", "SP_SCAN_RX", "SP_SCAN_RY", "SP_SYN_FD",
 }
+_PARAMS.update(EXTRA_SET_PARAMS)
 _LINE = re.compile(rb"\s*#SP\s*\[\s*(SP_\w+)\s*,\s*([IUF])\s*,\s*([^,\]]+)\s*\]\s*")
 
 
@@ -291,6 +294,7 @@ def _open(archive, series, setup, warnings):
         "channel_ids": ids, "bin_ns": dt, "tac_ns": tac, "macro_clock_hz": macro,
         "pixel_size_um": pixels, "bounds_um": bounds, "set_parameters": setup,
         "active_bins": active,
+        "acquisition": acquisition_info(root, setup, shape=(nt,nc,ny,nx,nh), series=series),
         "warnings": warnings, "synthetic": root.findtext("PL1Synthetic") == "true",
     }
     return Dataset(counts, time_ns, dt, names, metadata, preview)
