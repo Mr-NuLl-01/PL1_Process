@@ -50,7 +50,7 @@ export function decodeMap(payload) {
 export function autoRange(m, mode = 'auto') {
   const h = m.histogram;
   if (m.normalized) return [0,1];
-  if (isCategory(m.key)) return [0,m.key==='status'?7:1];
+  if (isCategory(m.key)) return [0,m.key==='status'?10:1];
   if (!h.n) return [0,1];
   if (mode==='auto' && (m.key==='phasor_g'||m.key==='phasor_s')) return [-1,1];
   let lo=h.p01, hi=h.p99;
@@ -129,8 +129,25 @@ export function drawMap(canvas, m, state, clipROI=null) {
     const [x0,y0,x1,y1]=box||[x-r,y-r,x+r,y+r];
     const xL=mx(x0)-xp/2, yT=my(y0)-yp/2;
     const rw=(x1-x0+1)*xp, rh=(y1-y0+1)*yp;
-    c.strokeStyle='#1b264caa';c.lineWidth=3;c.strokeRect(xL,yT,rw,rh);
-    c.strokeStyle='#fff';c.lineWidth=1.4;c.strokeRect(xL,yT,rw,rh);
+    if(box){
+      c.save();
+      c.beginPath();c.rect(left,top,pw,ph);c.rect(xL,yT,rw,rh);
+      c.fillStyle=clipROI?'#09163275':'#09163256';c.fill('evenodd');
+      c.fillStyle=clipROI?'#43dede29':'#47e1e11a';c.fillRect(xL,yT,rw,rh);
+      for(const [color,stroke] of [['#101b3a',5],['#fff',3.25],['#008c90',1.4]]){
+        c.strokeStyle=color;c.lineWidth=stroke;c.strokeRect(xL,yT,rw,rh);
+      }
+      if(Math.min(rw,rh)>12){
+        for(const px of [xL,xL+rw])for(const py of [yT,yT+rh]){
+          c.fillStyle='#fff';c.fillRect(px-3.5,py-3.5,7,7);
+          c.strokeStyle='#14384e';c.lineWidth=1.4;c.strokeRect(px-3.5,py-3.5,7,7);
+        }
+      }
+      c.restore();
+    }else{
+      c.strokeStyle='#112242d9';c.lineWidth=3.5;c.strokeRect(xL,yT,rw,rh);
+      c.strokeStyle='#fff';c.lineWidth=1.5;c.strokeRect(xL,yT,rw,rh);
+    }
   }
   if(!box) {
     const a=mx(x), b=my(y);
@@ -197,102 +214,202 @@ function niceTop(v) {
   const base=10**Math.floor(Math.log10(v));
   return Math.ceil(v*2/base)*base/2;
 }
-function curveLine(c, xs, ys, xf, yf, color, width) {
-  c.beginPath();c.strokeStyle=color;c.lineWidth=width;
-  let first=true;
-  for(let j=0;j<xs.length;j++) {
-    if(!Number.isFinite(ys[j])) {first=true;continue;}
-    const x=xf(xs[j]),y=yf(ys[j]);
-    if(first) {c.moveTo(x,y);first=false;} else c.lineTo(x,y);
+// Pure view transform. A displayed block contains complete groups of equal
+// width from one region only. A short final group is never pooled with a
+// full one. The fit snapshot, exported counts and residuals stay untouched.
+export function traceDisplay(trace, active, width, view={}) {
+  const cfg=trace.settings, n=trace.raw.length;
+  const from=view.from??0, to=view.to??n;
+  const mode=view.mode||'auto', native=mode==='native';
+  const unit=native?1:cfg.rebin, density=(to-from)/unit;
+  const dense=density>Math.min(256,Math.max(96,width/2));
+  const target=clamp(Math.floor(width/7),36,100);
+  const block=mode==='auto'&&dense ? 2**Math.ceil(Math.log2(density/target)) :
+    mode==='mean4'?4:mode==='mean16'?16:1;
+  const [lo,hi]=active||[0,n];
+  const regions=[lo,hi,cfg.start,cfg.stop,cfg.background_start,cfg.background_stop]
+    .filter(Number.isInteger).sort((a,b)=>a-b);
+  const groups=[], bins=[];
+  for(let j=1;j<regions.length;j++){
+    const a=regions[j-1],b=regions[j];
+    if(b<=a||b<=from||a>=to)continue;
+    const fit=a>=cfg.start&&b<=cfg.stop;
+    const dark=cfg.background_start!=null&&a>=cfg.background_start&&b<=cfg.background_stop;
+    const role=fit?'fit':dark?'dark':'outside';
+    let group=null;
+    for(let i=a;i<b;i+=unit){
+      const stop=Math.min(b,i+unit), u=stop-i, x=(i+stop-1)/2;
+      if(x<from||x>=to)continue;
+      let y=0,mu=null,parts=[];
+      if(fit&&!native){
+        const id=(i-cfg.start)/unit;
+        y=trace.obs[id];mu=trace.model[id];parts=trace.components.map(v=>v[id]);
+      }else{
+        for(let k=i;k<stop;k++)y+=trace.raw[k];
+        if(fit){mu=trace.native_model[i];parts=trace.native_components.map(v=>v[i]);}
+      }
+      const bg=(fit||dark)&&trace.values.valid?trace.values.background*u:null;
+      bins.push({i,stop,x,y,role});
+      if(!group||group.size===block||group.u!==u){
+        group={i,stop,u,role,size:0,y:0,mu,bg,parts,zeros:0};
+        groups.push(group);
+      }
+      if(group.size&&mu!==null){
+        group.mu+=mu;
+        parts.forEach((part,p)=>group.parts[p]+=part);
+      }
+      group.stop=stop;group.y+=y;group.zeros+=Number(y===0);group.size++;
+    }
   }
-  c.stroke();
+  for(const g of groups){
+    g.x=(g.i+g.stop-1)/2;g.y/=g.size;
+    if(g.mu!==null){
+      g.mu/=g.size;
+      g.parts=g.parts.map(v=>v/g.size);
+      g.residual=g.y-g.mu;
+    }
+  }
+  return {groups,bins,from,to,block,unit,native};
 }
 
-export function drawTrace(canvas,state,dragWindow=null) {
+export function drawTrace(canvas,state,dragWindow=null,view={}) {
   const {c,w,h}=canvas2d(canvas);
   const trace=state.trace;
   if(!trace||w<180||h<80)return null;
-  const {dt,n}=state.ws, duration=n*dt;
-  const cfg=trace.settings, logarithmic=state.yscale==='log';
-  const l=45,r=w-18, top=13, bottom=h-22;
-  const split=Math.floor(top+(bottom-top)*.69);
-  const rt=split+Math.min(10,(bottom-top)*.055), residualY=(bottom+rt)/2;
-  const xf=t=>l+t*(r-l)/duration;
-  // Rebin outer trace separately on each side so no pre-peak count
-  // contaminates a fitted group. Drop no short groups and never log-fit.
-  const outside=(a,b)=>{
-    const t=[], v=[];
-    for(let i=a;i<b;i+=cfg.rebin) {
-      const stop=Math.min(i+cfg.rebin,b);
-      let sum=0; for(let k=i;k<stop;k++)sum+=trace.raw[k];
-      t.push((i+(stop-i-1)/2)*dt); v.push(sum);
-    }
-    return {t,v};
-  };
-  const pre=outside(0,cfg.start),post=outside(cfg.stop,n);
-  const peak=Math.max(1,maxFinite(pre.v),maxFinite(post.v),maxFinite(trace.obs),maxFinite(trace.model));
-  const maximum=logarithmic?Math.ceil(Math.log10(peak)*2)/2+.15:niceTop(peak*1.04);
-  const minimum=logarithmic?-1:0;
-  const yf=v=>split-(clamp(logarithmic?Math.log10(Math.max(.1,v)):v,minimum,maximum)-minimum)/(maximum-minimum)*(split-top);
+  const {dt,n}=state.ws, cfg=trace.settings, logarithmic=(view.scale||state.yscale)==='log';
+  const l=w>800?61:46,r=w-18, top=12,bottom=h-21;
+  const series=traceDisplay(trace,state.ws.meta?.active_bins,r-l,view);
+  const {groups,bins,from,to,block,unit}=series;
+  const domain=to-from,duration=domain*dt,scale=(r-l)/domain;
+  const xf=i=>l+(i-from)*scale;
+  const dense=block>1, band=logarithmic||dense;
+  const split=Math.floor(top+(bottom-top)*.68)-(band?10:0);
+  const rt=split+(band?26:7), residualY=(bottom+rt)/2;
+  const fitGroups=groups.filter(g=>g.role==='fit');
+  const peak=Math.max(maxFinite(groups.map(g=>g.y)),maxFinite(groups.map(g=>g.mu)),
+    maxFinite(groups.map(g=>g.bg)),1.e-9);
+  const maximum=logarithmic?Math.ceil(Math.log10(Math.max(1,peak))*2)/2+.15:niceTop((peak<1.e-8?1:peak)*1.06);
+  // No forced 0.1-count plateau. The log domain adapts to the observed
+  // background level. Values below the viewport are clipped, never clamped.
+  const b=trace.values.background;
+  const minimum=logarithmic?(b>0?clamp(Math.floor(Math.log10(.75*b)),-7,-1):-2):0;
+  const yf=v=>split-((logarithmic?Math.log10(v):v)-minimum)/(maximum-minimum)*(split-top);
   const [t1,t2]=dragWindow||[cfg.start,cfg.stop];
-  const left=xf(t1*dt), right=xf(t2*dt);
-  c.fillStyle='#f5f7fc';c.fillRect(l,top,left-l,bottom-top);c.fillRect(right,top,r-right,bottom-top);
+  const left=xf(t1),right=xf(t2);
+  const shade=(a,z,color)=>{
+    const x=clamp(xf(a),l,r),x2=clamp(xf(z),l,r);
+    c.fillStyle=color;c.fillRect(x,top,x2-x,bottom-top);
+  };
+  shade(0,t1,'#e7ebf4');shade(t2,n,'#e7ebf4');
+  if(dragWindow)shade(t1,t2,'#e7f4ff');
+  if(cfg.background_start!=null)shade(cfg.background_start,cfg.background_stop,'#dcf5ef');
+  const [a,z]=state.ws.meta?.active_bins||[0,n];
+  shade(0,a,'#e8ecf4');shade(z,n,'#e8ecf4');
+  const tickSpace=Math.max(1,Math.floor((split-top)/18));
   const yticks=[];
-  if(logarithmic) {
-    const stride=Math.max(1,Math.ceil((maximum-minimum)/Math.max(3,Math.floor((split-top)/20))));
-    for(let k=minimum;k<=maximum;k+=stride)yticks.push(10**k);
-  } else {
-    for(let k=0;k<=4;k++)yticks.push(maximum*k/4);
+  if(logarithmic){
+    const step=Math.max(1,Math.ceil((maximum-minimum)/tickSpace));
+    for(let k=Math.floor(maximum);k>=minimum;k-=step)yticks.push(10**k);
+  }else{
+    const ticks=clamp(tickSpace,1,4);
+    for(let k=0;k<=ticks;k++)yticks.push(maximum*k/ticks);
   }
   for(const v of yticks){
-    const y=yf(v);line(c,l,y,r,y,grid);txt(c,num(v,3),l-7,y,'right');
+    const y=yf(v);line(c,l,y,r,y,grid);
+    txt(c,v&&v<.001?v.toExponential(0):num(v,3),l-7,y,'right');
   }
-  const nticks=Math.max(3,Math.min(7,Math.floor((r-l)/72)));
+  const nticks=clamp(Math.floor((r-l)/80),3,16);
   const rawStep=duration/nticks,order=10**Math.floor(Math.log10(rawStep));
   const stride=[1,2,2.5,4,5,8,10].find(v=>v>=rawStep/order)*order;
-  for(let k=0;k<=duration+1e-7;k+=stride) {
-    const x=xf(k);line(c,x,top,x,bottom,grid);
-    if(x<r-26)txt(c,num(k),x,bottom+13,'center');
+  const tickStart=Math.ceil(from*dt/stride-1e-9);
+  for(let j=tickStart;j<=tickStart+nticks+1;j++){
+    const x=xf(j*stride/dt);if(x>r+.01)break;
+    line(c,x,top,x,bottom,grid);
+    if(x<r-27)txt(c,num(j*stride,7),x,bottom+13,'center');
   }
   txt(c,'ns',r,bottom+13,'right');
-  line(c,l,split,r,split,axis);
-  line(c,l,top,l,split,axis);
-  line(c,l,residualY,r,residualY,axis);
-  txt(c,'Δ',l-9,residualY,'right');
-  const drawPoints=(times,values,color)=>{
-    const radius=clamp((r-l)/Math.max(10,n/cfg.rebin)*.62,.85,2.5);
-    for(let j=0;j<times.length;j++){
-      const value=values[j];
-      if(value===0&&logarithmic)continue;
-      circle(c,xf(times[j]),yf(value),radius,color);
+  line(c,l,split,r,split,axis);line(c,l,top,l,split,axis);
+  line(c,l,residualY,r,residualY,axis);txt(c,'Δ',l-9,residualY,'right');
+  const tone=role=>role==='fit'?measurement:role==='dark'?'#078777':'#99a8c0';
+  if(band){
+    // Exact zero positions in a physically separate strip. Even when
+    // displaying means, its marks come from the unaveraged groups.
+    const zy=split+13;
+    txt(c,'0 行',l-7,zy,'right','#66788e');
+    c.fillStyle='#f0f3f8';c.fillRect(l,zy-2.5,r-l,5);
+    c.save();c.globalAlpha=.72;
+    for(const v of bins)if(v.y===0){
+      const x=xf(v.x);
+      line(c,x,zy-1.8,x,zy+1.8,tone(v.role),clamp(scale*(v.stop-v.i)*.46,.55,2.5));
     }
-  };
-  drawPoints(pre.t,pre.v,'#9eabc5');drawPoints(post.t,post.v,'#9eabc5');
-  drawPoints(trace.time,trace.obs,measurement);
-  if(trace.components?.length>1){
-    const colors=['#397a91','#8458ba','#399861'];
-    c.save();c.setLineDash([3,3]);
-    trace.components.forEach((values,i)=>{
-      const visible=values.map(v=>logarithmic&&v<.1?null:v);
-      curveLine(c,trace.time,visible,xf,yf,colors[i],1.1);
-    });
     c.restore();
   }
-  curveLine(c,trace.time,trace.model,xf,yf,model,2);
-  let range=0;for(const v of trace.residual)if(Number.isFinite(v))range=Math.max(range,Math.abs(v));
-  const rf=v=>residualY-v/(range||1)*(bottom-rt)*.47;
-  curveLine(c,trace.time,trace.residual,xf,rf,residual,1.1);
-  if(bottom-rt>29 && range>0) {
+  c.save();c.beginPath();c.rect(l-1,top-2,r-l+2,split-top+4);c.clip();
+  // Measured samples are points or horizontal block marks; never connect
+  // two empirical values into an invented interpolated measurement.
+  for(const g of groups){
+    if(logarithmic&&g.y===0)continue;
+    const x=xf(g.x),y=yf(g.y),color=tone(g.role);
+    if(g.size>1){
+      const hw=clamp((g.stop-g.i)*scale*.39,1.2,22);
+      line(c,x-hw,y,x+hw,y,color,1.6);
+    }
+    circle(c,x,y,clamp(scale*(g.stop-g.i)*.44,.9,dense?1.85:2.5),color);
+  }
+  function seriesLine(id,color,stroke,component=-1,dash=[]){
+    // A partial group has different exposure: draw a stand-alone marker.
+    // One path per section also keeps dash spacing independent of bin width.
+    c.save();c.lineWidth=stroke;c.strokeStyle=color;c.setLineDash(dash);
+    let last=null, length=0;
+    function flush(){
+      if(length>1)c.stroke();
+      else if(last)circle(c,last.x,last.y,stroke+.3,color);
+      last=null;length=0;
+    }
+    for(const g of groups){
+      const v=component>=0?g.parts[component]:g[id];
+      if(!Number.isFinite(v)||(logarithmic&&v<=0)){flush();continue;}
+      const x=xf(g.x),y=yf(v);
+      if(last&&last.stop===g.i&&last.u===g.u&&last.role===g.role){
+        c.lineTo(x,y);
+      }else{
+        flush();c.beginPath();c.moveTo(x,y);
+      }
+      length++;last={x,y,stop:g.stop,u:g.u,role:g.role};
+    }
+    flush();c.restore();
+  }
+  if(trace.components?.length>1)
+    ['#397a91','#8458ba','#399861'].slice(0,cfg.components)
+      .forEach((color,i)=>seriesLine('parts',color,1.15,i,[3,3]));
+  seriesLine('mu',model,2);
+  seriesLine('bg','#008477',1.45,-1,[5,4]);
+  c.restore();
+
+  let range=0;
+  for(const g of fitGroups)if(Number.isFinite(g.residual))range=Math.max(range,Math.abs(g.residual));
+  const rf=v=>residualY-v/(range||1)*(bottom-rt)*.44;
+  // Stems encode measured residuals without implying between-bin data.
+  c.save();c.globalAlpha=dense?.94:.72;
+  for(const g of fitGroups)if(Number.isFinite(g.residual)){
+    const x=xf(g.x),y=rf(g.residual);
+    const sw=clamp((g.stop-g.i)*scale*.53,.6,dense?4:2);
+    line(c,x,residualY,x,y,g.residual<0?'#9873b8':residual,sw);
+  }
+  c.restore();
+  if(bottom-rt>29&&range>0){
     txt(c,num(range,2),l-9,rt,'right');txt(c,'−'+num(range,2),l-9,bottom,'right');
   }
   for(const x of [left,right]) {
-    c.save();c.setLineDash([4,3]);line(c,x,top,x,bottom,'#788adb',1.2);c.restore();
-    if(trace.source==='map')continue;
-    c.fillStyle='#5369db'; c.beginPath(); c.moveTo(x-4,top-5);
+    if(x<l||x>r)continue;
+    c.save();c.globalAlpha=dragWindow?1:.72;line(c,x,top,x,bottom,'#ffffff',3.5);
+    line(c,x,top,x,bottom,'#5266c9',dragWindow?2.8:1.6);c.restore();
+    if(state.traceSource==='map'||view.expanded)continue;
+    c.fillStyle='#5369db';c.beginPath();c.moveTo(x-4,top-5);
     c.lineTo(x+4,top-5);c.lineTo(x+4,top);c.lineTo(x,top+4);c.lineTo(x-4,top);
     c.closePath();c.fill();
   }
-  return {l,r,top,bottom,left,right,pre,post};
+  return {l,r,top,bottom,left,right,minimum,maximum,split,...series};
 }
 
 export function drawHistogram(canvas,m,hist=null) {

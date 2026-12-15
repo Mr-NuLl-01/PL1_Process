@@ -38,6 +38,8 @@
       <button id="tiff-figure" class="button primary"><i data-icon="picture"></i>图件设置与导出</button>
       <button id="tiff-colors" class="button"><i data-icon="sliders"></i>调色与归一化</button>
       <button id="tiff-hist" class="button"><i data-icon="chart"></i>直方图设置</button>
+      <button id="tiff-phasor" class="button" hidden><i data-icon="chart"></i>单指数等效相量</button>
+      <p id="tiff-phasor-tip" class="hint"></p>
       <div id="tiff-selection" role="status"></div>
     </section>
     <div class="titlebar"><h2><i data-icon="sliders"></i>分析参数</h2><button id="reset" class="text-btn" title="恢复当前通道的默认设置"><i data-icon="reset"></i>重置</button></div>
@@ -58,26 +60,50 @@
         <div class="separator"></div>
         <div class="field">
           <div class="label">拟合区间 <div class="seg tiny" id="units" aria-label="区间单位"><button type="button" data-value="bin" class="active">bin</button><button type="button" data-value="ns">ns</button></div></div>
+          <select id="gate-mode" aria-label="拟合区间模式">
+            <option value="local_after">逐点峰后 · 默认</option>
+            <option value="local_peak">逐点峰道 · 从峰起</option>
+            <option value="shared">全图峰后 · 共用起点</option>
+            <option value="manual">手动 · 共用区间</option>
+          </select>
           <div class="row gate-row">
             <label><span class="prefix" title="含起点">T₁</span><input id="start" aria-label="拟合起点" type="number" min="0" step="1" required></label>
             <span class="to">–</span>
             <label><span class="prefix" title="不含终点">T₂</span><input id="stop" aria-label="拟合终点" type="number" min="1" step="1" required></label>
           </div>
-          <div class="hint-row"><span id="window-caption"></span><button type="button" class="text-btn" id="peak" title="将起点设为全图峰值后一个时间合并宽度">取峰后</button></div>
+          <div class="hint-row"><span id="window-caption"></span><button type="button" class="text-btn" id="peak" title="按当前单点、邻域或选区的实测曲线寻峰，从峰后一个合并宽度开始">逐点峰后</button></div>
         </div>
         <label>时间分辨率 <span class="subunit">Res</span><select id="rebin" aria-label="时间分辨率"></select></label>
         <div class="row">
           <label title="汇总附近像素后再拟合；边缘裁切，总光子数图保持原样">空间求和<select id="radius" aria-label="空间求和"><option value="0">单像素</option><option value="1">3 × 3</option><option value="2">5 × 5</option><option value="3">7 × 7</option><option value="4">9 × 9</option></select></label>
           <label title="窗口内总计数小于此值的像素不参与拟合">光子阈值<input type="number" id="min-counts" min="0" step="1" required></label>
         </div>
-        <label>计算后端<select id="backend" aria-label="计算后端"><option value="auto">自动选择</option><option value="cpu">CPU · 批量计算</option><option value="cuda">CUDA · GPU</option></select></label>
+        <div class="field bg-setup">
+          <label>恒定背景光 <span class="subunit">B</span>
+            <select id="bg-mode" aria-describedby="bg-tip">
+              <option value="joint">自动 · 逐点联合拟合</option>
+              <option value="reference">参考暗窗 · 联合估计</option>
+              <option value="fixed">固定 · 已知暗计数</option>
+            </select>
+          </label>
+          <div id="bg-ref" hidden>
+            <div class="row">
+              <label>起点 / bin<input id="bg-start" type="number" min="0" step="1" placeholder="含" disabled required></label>
+              <label>终点 / bin<input id="bg-stop" type="number" min="1" step="1" placeholder="不含" disabled required></label>
+            </div>
+            <button id="bg-tail" class="text-btn" type="button" title="保留采集区末尾八分之一作参考；如有重叠，会同步缩短拟合区间">留末 1/8 作暗窗，调整 T₂</button>
+          </div>
+          <label id="bg-fix" hidden>计数 / 像素 / 原生道<input type="number" id="background" min="0" step="any" placeholder="输入独立标定值" disabled required></label>
+          <div class="bg-tip" id="bg-tip">零计数参与估计，不预扣背景。</div>
+        </div>
+        <label title="为当前整图逐像素拟合加速，非多文件批处理。点帮助查看 CUDA 安装方法。">计算后端<select id="backend" aria-label="计算后端"><option value="auto">自动选择</option><option value="cpu">CPU · 批量计算</option><option value="cuda">CUDA · GPU</option></select></label>
+        <button id="cuda-guide" type="button" class="text-btn">如何用 CUDA 加速当前整图？</button>
         <details id="advanced">
           <summary>参数约束 <i data-icon="down"></i></summary>
           <div class="row">
             <label>τ 下限 / ns<input type="number" id="tau-min" min="0" step="any" placeholder="自动"></label>
             <label>τ 上限 / ns<input type="number" id="tau-max" min="0" step="any" placeholder="自动"></label>
           </div>
-          <label title="每个原生道的固定背景计数。留空则拟合一个非负常数。">固定背景 / 原生道<input type="number" id="background" min="0" step="any" placeholder="留空，自动拟合"></label>
           <label>最大迭代数<input id="iterations" type="number" min="2" max="800" step="1" required></label>
         </details>
       </fieldset>
@@ -141,7 +167,8 @@
         <section class="panel decay">
           <div class="panel-head">
             <h2>衰减曲线</h2><span class="unit muted" id="trace-desc">TRPL</span>
-            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend"><i class="dot"></i>计数<i class="line"></i>拟合</span>
+            <button class="text-btn" id="trace-expand" title="放大曲线、读取原生道与查看显示均值；不改变拟合和导出"><i data-icon="area"></i><span id="trace-density">放大</span></button>
+            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend"><i class="dot"></i>计数<i class="line"></i>拟合<i class="base"></i>背景</span>
             <div class="seg tiny" id="yscale" role="group" aria-label="纵轴标度"><button data-value="log" class="active">对数</button><button data-value="linear">线性</button></div>
           </div>
           <div class="chart-stage"><canvas id="trace" aria-label="荧光衰减曲线和计数残差，拖动选择拟合窗口"></canvas></div>

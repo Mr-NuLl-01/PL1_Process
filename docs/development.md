@@ -1,4 +1,4 @@
-# PL1 Process 2.0 · 开发与复现
+# PL1 Process 2.1 · 开发与复现
 
 ## 开发环境
 
@@ -20,6 +20,7 @@ py -3.12 -m venv .venv
 | --- | --- |
 | `reader.py` | `load_dataset(path, set_path=None, *, series=0)`：按时刻读取，返回 `Dataset`。保留整型 `[C,Y,X,H]` 原始计数、ADC 左边缘时间、通道名与标定；不会凭寿命预览字段推断强度。 |
 | `examples.py` | `make_examples(directory)`：从解析光场和噪声模型生成原生 v1、SET 与已知真值；不读取测量。 |
+| `gating.py` | 寻找有连续支持的原生峰；按照实际起始道分桶，同起点的像素批量送进 NumPy 或 CuPy。 |
 | `fit.py` | 无状态的 `fit_trace` / `fit_map`。每条记录最后一维是时间。NumPy/CuPy 使用同一双精度求解流程；参数与统计量见[拟合原理](fitting.md)。 |
 | `analysis.py` | `Analysis` 对应一个数据集、一个通道。`Settings` 冻结参数，`MapRun` 绑定结果与设置。实施窗口、邻域总和、选区和逐分量占比；不更改原始强度。 |
 | `exports.py` | 原值或归一化的 TIFF/CSV、基础 PNG、色表、全窗时间矩和 G/S。 |
@@ -87,7 +88,14 @@ python -m pl1 convert out/ch2/tau_int.tif --tiff-kind lifetime --scale-um 5 --co
 python -m pl1 convert out/ch2/intensity.tif --histogram --hist-height probability --normalize -o out/intensity_hist.csv
 ```
 
-`run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 默认开始位置按本次 rebin 和峰位计算；GUI 手动改 Res 仍保留正在观察的区间，点「取峰后」可重新定位。
+`run` 的 JSON 写 stdout，进度写 stderr。退出码 0 = 完成且存在有效像素，2 = 参数/读取/运行错误，3 = 已写出诊断但无有效拟合像素，130 = 用户中断（界面正常退出为 0）。重复运行必须指定不同的空目录。`--res` 是完整时间窗道数，必须整除原生总道数；`--rebin` 是每组汇总多少原生道，二选一。CLI 和 GUI 默认从每个像素的峰后一个合并宽度起算。手动门会保留原始道边界；自动门在 Res 改变后重新计算。命令行使用 `--gate local-after`、`--gate local-peak` 或 `--gate shared`；与 `--start N` 手动起点互斥。`--background-window A B` 与 `--background VALUE` 同样互斥，省略二者则逐条联合估计背景。例如：
+
+```console
+python -m pl1 run examples/Helix_mono.iss-tdflim -o check_auto --res 256 --gate local-after --point 48 36
+python -m pl1 run examples/Helix_mono.iss-tdflim -o check_dark --res 256 --gate shared --background-window 0 16 --point 48 36
+```
+
+`Analysis.describe()["defaults"]` 是 GUI 默认设置；旧 Python 调用直接向 `make_settings` 提供起止而未指定 `gate_mode` 时仍为 manual。参考暗窗、填充区、时间锚点、状态 8–10 见[拟合说明](fitting.md)。`tests/test_background_gate.py` 只用合成数据，包含稀疏计数局部极值、强背景短脉冲、不同像素峰位、末尾不完整组以及真实 CLI 入口回归。
 
 ## 本机桥接与状态一致性
 
@@ -100,7 +108,7 @@ python -m pl1 convert out/ch2/intensity.tif --histogram --hist-height probabilit
 - `image` 返回小端 float64 的 base64 数值、形状、直方图和单位。单独的 NaN 保留在浮点缓冲；JSON 中无效统计量以 null 表示。`experimental` 增删实验图层。
 - `reference` 以二进制发送不超过 128 MiB 的 TIFF，`X-PL-Spec` 指定版本与比较对象；`clear-reference` 释放它。比较指标可在 `analysis.json` 内复核。
 - `histogram` 接受列数、X 数据域模式、范围与 Y 表达方式；色标本身不改变计数。
-- `phasor` 只在已打开原始曲线时接受显式物理参数；`ffs` 接收独立、明确格式的 ≤64 MiB 数据，仅使用原始时序。两接口不修改当前拟合。
+- `phasor` 根据服务端数据类型分流。原始曲线接受积分窗等实测参数；按寿命（ns）导入的未归一化数值 TIFF 只接受 `period_ns` 与 `repetition_mhz` 二选一和 `harmonic`，输出明确标记的单指数等效坐标，不生成光子场；`ffs` 接收独立、明确格式的 ≤64 MiB 数据，仅使用原始时序。两接口不修改当前拟合。
 - `export` 接受现有字段、显示设置、分析参数和导出类型；目标文件名和目录由程序生成。选择整图像素时可单独导出 `trace`、`parameters` 或 `trace_bundle`；图件另有独立的色标、标定和裁切参数。`ping` 供空闲判断，`quit` 主动退出。
 
 所有动作路径均以 `/api/` 开头。本接口是本地 UI 的内部实现，不作为远程服务暴露。第三方批处理应优先使用 CLI 或 Python 接口。
@@ -118,7 +126,7 @@ python -m playwright install chromium
 python scripts/gui_smoke.py --screenshots out/gui
 ```
 
-`gui_smoke.py` 也可用 `--browser` 指向已安装的 Chrome/Edge，或用 `--executable` 指向冻结的 PL1 程序。它通过本机工作台真实导入合成原生文件，切换第二通道、手动拖动窗、框选、取消重算、校验归一化与数值 TIFF、导出结果、逐项核对 SHA-256，并以 2.0 面板测试 TIFF 静态工作区、严格原像素回放、密度直方图、校准双份图件、相量和 FFS；检查网页未请求外部资源。截图优先使用全新目录。测试不会读取项目目录以外的实验数据。
+`gui_smoke.py` 也可用 `--browser` 指向已安装的 Chrome/Edge，或用 `--executable` 指向冻结的 PL1 程序。它通过本机工作台真实导入合成原生文件，切换第二通道、手动拖动窗、框选、取消重算、校验归一化与数值 TIFF、导出结果、逐项核对 SHA-256，并以 2.0 面板测试 TIFF 静态工作区、严格原像素回放、密度直方图、校准双份图件、相量和 FFS；用 1024 道稀疏样例依次测试 Res=256/512/1024、只读曲线放大、手动与自动门、参考暗窗、独立 g–s 图版、寿命 TIFF 等效模式与 CUDA 帮助；检查网页未请求外部资源。截图优先使用全新目录。测试不会读取项目目录以外的实验数据。
 
 合成数据的 CPU 验收以已知起点和同模型比较。原生分辨率下，`benchmark_fit.py` 要求每组有效率至少 99%，两种平均寿命的绝对相对误差中位数 ≤5%、P95 ≤20%。双后端比较另要求状态一致率 ≥99%，共同有效像素的两种平均寿命相对差 P99 ≤0.1%。这只衡量已有模型的数值实现，不代表仪器校准、真实材料准确度或 GPU 必然更快。没有 CUDA 的机器会跳过硬件一致性测试，其他测试照常执行。
 

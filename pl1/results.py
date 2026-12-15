@@ -35,20 +35,29 @@ def write_trace(path, trace, dt):
                           "model_counts", "residual_counts", "native_model_counts",
                           "native_residual_counts", "native_background_counts",
                           *[f"native_component_{i+1}_counts" for i in range(k)],
-                          *[f"group_component_{i+1}_counts" for i in range(k)]])
+                          *[f"group_component_{i+1}_counts" for i in range(k)],
+                          "group_background_counts", "in_background_window",
+                          "reference_expected_native_counts"])
         for i, count in enumerate(trace["raw"]):
             group = [""] * 6
+            group_bg = ""
+            in_ref = (cfg.get("background_start") is not None
+                      and cfg["background_start"] <= i < cfg["background_stop"])
+            b = trace["values"]["background"]
             parts = [""] * k
             if cfg["start"] <= i < cfg["stop"] and (i - cfg["start"]) % cfg["rebin"] == 0:
                 j = (i - cfg["start"]) // cfg["rebin"]
                 group = [i, min(i + cfg["rebin"], cfg["stop"]), trace["time"][j],
                          trace["obs"][j], trace["model"][j], trace["residual"][j]]
                 parts = [trace["components"][c][j] for c in range(k)]
+                if b is not None:
+                    group_bg = (group[1] - i) * b
             native = trace["native_model"][i]
             native_residual = "" if native is None else count - native
             background = "" if native is None else trace["values"]["background"]
             csv_out.writerow([i, i * dt, count, *group, native, native_residual, background,
-                              *[trace["native_components"][c][i] for c in range(k)], *parts])
+                              *[trace["native_components"][c][i] for c in range(k)], *parts,
+                              group_bg, int(in_ref), b if in_ref else ""])
 
 
 def write_point_table(path, trace):
@@ -66,7 +75,25 @@ def write_point_table(path, trace):
         for k, v in trace["settings"].items():
             out.writerow(["settings." + k, v, {"dt_ns": "ns", "start": "bin",
                           "stop": "bin", "rebin": "bin", "background": "counts/pixel/bin",
-                          "tau_min_ns": "ns", "tau_max_ns": "ns"}.get(k, ""), "stop is exclusive" if k == "stop" else ""])
+                          "background_start": "bin", "background_stop": "bin",
+                          "tau_min_ns": "ns", "tau_max_ns": "ns"}.get(k, ""),
+                          "stop is exclusive" if k in ("stop", "background_stop") else ""])
+        for key, value in trace["gate_check"].items():
+            out.writerow(["gate." + key, value, "" if key in ("mode", "before_peak") else "bin",
+                          "Native support; start is actual, not nominal"])
+        check = trace["background_check"]
+        out.writerow(["background_mode", check["mode"], "", "joint, reference, or fixed"])
+        out.writerow(["support_pixels", check["pixels"], "pixels", "spatially summed support"])
+        out.writerow(["background_per_pixel", check["per_pixel"], "counts/pixel/bin", "support average"])
+        out.writerow(["background_per_full_group", check["per_full_group"], "counts/group", "full width only"])
+        out.writerow(["zero_bins", check["zero_bins"], "bins", "native zero-count bins inside gate"])
+        out.writerow(["zero_groups", check["zero_groups"], "groups", "zero-count groups inside gate"])
+        for name in ("late", "reference"):
+            if check[name] is not None:
+                for key, val in check[name].items():
+                    unit = {"mean": "counts/bin", "expected": "counts/bin", "counts": "counts",
+                            "zeros": "bins", "start": "bin", "stop": "bin"}.get(key, "")
+                    out.writerow([name + "." + key, val, unit, "late includes signal; native [start, stop)"])
         for key, value in trace["values"].items():
             m = metric(key)
             out.writerow([key, value, m["units"], m["title"]])
@@ -80,7 +107,7 @@ def write_point_zip(path, work, trace):
         write_trace(stage / "trace.csv", trace, work.dataset.bin_ns)
         write_point_table(stage / "parameters.csv", trace)
         _json(stage / "trace.json", {k: trace[k] for k in ("source", "center", "bounds",
-              "settings", "backend", "values", "reason", "note", "total")})
+              "settings", "backend", "values", "reason", "note", "total", "background_check", "gate_check")})
         files = sorted(stage.iterdir())
         sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out:
@@ -137,6 +164,17 @@ def _record(analysis, run, arrays, display):
             "note": run.result.note, "elapsed_seconds": run.seconds,
             "status_counts": dict(zip(codes.tolist(), counts.tolist())),
             "model": "tail-only sum A_i exp(-t/tau_i) + B; Poisson counts; no IRF reconvolution",
+            "gate_policy": ("Manual: start is shared. Automatic: start is nominal only; "
+                            "gate_start and peak_bin maps store actual native bins. "
+                            "A missing gate means no fit. Stop is exclusive. "
+                            "Local peak search stops at T2. Shared uses the acquisition-wide peak."),
+            "time_origin": ("A_i is the fitted first native bin above B at the actual gate. "
+                            "Alpha, fraction, tau_amp and tau_int can change with that origin. "
+                            "Check a common tail gate for quantitative comparisons."),
+            "background_mode": run.settings.fit.background_mode,
+            "background_units": ("B: counts/native bin over actual spatial support; fixed input: counts/pixel/native bin. "
+                                 "Reference: one disjoint aggregate observation with mean B * reference width. "
+                                 "All zeros included; no pre-subtraction."),
             "tau_amp": "sum(A_i*tau_i)/sum(A_i)",
             "tau_int": "sum(A_i*tau_i^2)/sum(A_i*tau_i)",
         }
@@ -175,7 +213,8 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
         write_trace(dest / "trace.csv", trace, analysis.dataset.bin_ns)
         write_point_table(dest / "trace_parameters.csv", trace)
         metadata["trace"] = {k: trace[k] for k in (
-            "source", "center", "bounds", "total", "values", "settings", "backend", "reason", "note")}
+            "source", "center", "bounds", "total", "values", "settings", "backend", "reason", "note",
+            "background_check", "gate_check")}
     _json(dest / "analysis.json", metadata)
     with (dest / "SHA256SUMS.txt").open("w", encoding="ascii") as manifest:
         for file in sorted(dest.iterdir()):

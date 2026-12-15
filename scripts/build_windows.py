@@ -22,11 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 STATIC = ("index.html", "app.js", "plots.js", "style.css", "mark.svg",
           "phasor.js", "phasor.css", "ffs.js")
-MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fit",
+MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fit", "gating",
            "reader", "reference", "results", "server", "workspace", "tiff",
            "distribution", "figures", "phasor", "ffs", "acquisition")
 DOCS = ("user-guide", "development", "format", "fitting", "exports",
-        "figures", "Phasor", "ffs", "acquisition")
+        "figures", "Phasor", "ffs", "acquisition", "quickstart")
 ARCHIVES = {
     "python-3.12.10-embed-amd64.zip": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     "numpy-2.3.5-cp312-cp312-win_amd64.whl": "86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa",
@@ -159,6 +159,13 @@ def add_instructions(folder, executable):
     for name in DOCS:
         shutil.copyfile(ROOT / "docs" / f"{name}.md", folder / "docs" / f"{name}.md")
     shutil.copyfile(ROOT / "README.md", folder / "README.md")
+    shutil.copyfile(ROOT / "LICENSE", folder / "LICENSE")
+    shutil.copyfile(ROOT / "docs" / "manual.html", folder / "docs" / "manual.html")
+    (folder / "docs" / "assets").mkdir()
+    for filename in ("README.md", "synthetic-intensity.png", "synthetic-lifetime.png",
+                     "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
+                     "synthetic-tiff-equivalent-phasor.png"):
+        shutil.copyfile(ROOT / "docs" / "assets" / filename, folder / "docs" / "assets" / filename)
     make_examples(folder / "examples")
     (folder / "START_HERE.txt").write_text(
         "PL1 Process  |  Windows x64  |  CPU\n\n"
@@ -166,8 +173,13 @@ def add_instructions(folder, executable):
         "2. 等待本机工作台打开。没有自动打开时，将终端中的 127.0.0.1 地址完整复制到 Edge。\n"
         "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）或单页数值 TIFF。\n"
         "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
-        "5. 结束时点文件 → 退出。使用说明见 docs/user-guide.md。\n\n"
+        "5. 结束时点文件 → 退出。使用说明：双击 docs/manual.html（离线）或阅读 docs/user-guide.md。\n\n"
         "程序无需安装 Python 或联网。使用 CUDA 请按说明启动源码版，不要修改便携运行时。\n"
+        "CUDA 加速的是当前单张图、所选通道的逐像素拟合，不是多文件处理。\n"
+        "需要 NVIDIA CUDA 12 兼容驱动与 64 位 Python 3.12；解压同版本源码包。\n"
+        "先运行 start_windows.cmd 并退出工作台；再运行 install_cuda12.cmd，按 Y 安装。\n"
+        "自检通过后再次点 start_windows.cmd，计算后端 → CUDA · GPU → 拟合全图。\n"
+        "底栏应显示‘全图 CUDA’；自动模式可能回退 CPU，请看实际后端。\n"
         "拟合是原始计数的指数尾段估计，不是原厂软件的反卷积重建。\n"
         "示例全由程序合成，不是测量结果。核对校验可使用 SHA256SUMS.txt。\n"
         "If no app view opens, paste the full temporary address into Microsoft Edge.\n",

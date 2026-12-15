@@ -195,12 +195,20 @@ class Workspace:
         return work.point(data["point"], make_settings(work.dataset, data["settings"]))
 
     def phasor(self, data):
-        from .phasor import phasor_payload
+        from .phasor import lifetime_phasor_payload, phasor_payload
         with self._lock:
             self._check(data, revision=True)
-            self._time_data()
             work = self.work
-        return phasor_payload(work.counts, work.dataset.bin_ns, **data["params"])
+        params = data.get("params")
+        if not isinstance(params, dict):
+            raise ValueError("请提供相量参数。")
+        if not work.has_trace:
+            if work.phasor_block:
+                raise ValueError(work.phasor_block)
+            if set(params) - {"period_ns", "repetition_mhz", "harmonic"}:
+                raise ValueError("寿命等效投影仅接受激发周期或重复频率及谐波；它不包含实测时间道。")
+            return lifetime_phasor_payload(work.plane.values, **params)
+        return phasor_payload(work.counts, work.dataset.bin_ns, **params)
 
     def experimental(self, data):
         with self._lock:

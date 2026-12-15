@@ -1,0 +1,132 @@
+"""Tail-gate selection in native bins; no interpolation or post-fit peak hunting."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+
+from . import fit
+
+MODES = ("local_after", "local_peak", "shared", "manual")
+
+
+def supported_peak(histograms, active, cancel=None, *, stop=None):
+    """Find a measured peak inside a sustained, non-flat pulse.
+
+    Ignore the largest event in every candidate interval when locating the
+    pulse. This avoids centering a fit on one isolated late hot bin. Then
+    choose the first supported native maximum nearby, never the maximum of
+    a rebinned, plotted or fitted curve. A confidence screen on the remaining
+    photons is a heuristic, not a significance claim. Work in bounded tiles.
+    """
+    lo, hi = active
+    support_width = hi-lo
+    # A later echo deliberately excluded with T2 must not steal the peak.
+    # Use acquisition width, not the user's cutoff, for the kernel scale.
+    hi = min(hi, stop) if stop is not None else hi
+    shape = histograms.shape[:-1]
+    n = hi - lo
+    size = int(np.prod(shape))
+    peaks = np.full(size, -1, dtype=np.int64)
+    if n < 5:
+        return peaks.reshape(shape)
+    win = min(n, max(5, min(24, round(support_width / 64))))
+    batch = max(1, min(512, 262144 // n))
+    for first in range(0, size, batch):
+        fit._check(cancel)
+        ix = np.arange(first, min(size, first+batch))
+        rows = histograms[np.unravel_index(ix, shape)] if shape else histograms[np.newaxis, :]
+        y = np.asarray(rows[:, lo:hi], dtype=np.float64)
+        integral = np.zeros((len(ix), n+1))
+        np.cumsum(y, axis=1, out=integral[:, 1:])
+        sums = integral[:, win:] - integral[:, :-win]
+        strongest = np.lib.stride_tricks.sliding_window_view(y, win, axis=1).max(2)
+        sustain = sums - strongest
+        left = sustain.argmax(1)
+        rr = np.arange(len(ix))
+        expected = integral[:, -1] * ((win-1)/n)
+        good = sustain[rr, left] >= np.maximum(5., expected + 3.5*np.sqrt(expected+1.))
+        # Include a small shoulder on the rising side, so that one high
+        # native peak excluded by trimming can still anchor the gate.
+        idx = left[:, None] + np.arange(-max(1, win//4), win)
+        inside = (idx >= 0) & (idx < n)
+        idx = np.clip(idx, 0, n-1)
+        heights = y[rr[:, None], idx]
+        context = (integral[rr[:, None], np.minimum(idx+3, n)]
+                   - integral[rr[:, None], np.maximum(idx-2, 0)] - heights)
+        # Suppress an isolated instrumental spike surrounded by silence.
+        supported = inside & (context >= np.minimum(heights*.1, 3.))
+        values = np.where(supported, heights, -1.)
+        j = values.argmax(1)
+        found = good & (values[rr, j] > 0)
+        peaks[ix[found]] = lo + idx[rr, j][found]
+    return peaks.reshape(shape)
+
+
+def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
+    """Bucket equal starts so CPU/CUDA both solve groups, not pixel loops."""
+    if mode == "manual":
+        return fit.fit_map(data, cfg, progress, cancel)
+    if cfg.backend == "cuda":
+        available, reason = fit.cuda_status()
+        if not available:
+            raise RuntimeError(reason)
+    shape = data.shape[:-1]
+    n = int(np.prod(shape))
+    if mode == "shared":
+        peaks = np.full(n, global_peak, dtype=np.int64)
+    else:
+        peaks = supported_peak(data, active, cancel, stop=cfg.stop).reshape(-1)
+    starts = peaks + (0 if mode == "local_peak" else cfg.rebin)
+    # A failed detection or late peak must not jump to the beginning of
+    # acquisition. Only manual mode can select an arbitrary interval.
+    p = 2*cfg.components + int(cfg.background is None)
+    usable = (peaks >= 0) & (starts + p*cfg.rebin < cfg.stop)
+    overlap = np.zeros(n, dtype=bool)
+    if cfg.background_width:
+        overlap = usable & (cfg.background_start < cfg.stop) & (cfg.background_stop > starts)
+        usable &= ~overlap
+    result = fit._empty(n, cfg.components)
+    result["peak_bin"] = np.where(peaks >= 0, peaks, np.nan)
+    result["gate_start"] = np.where(usable, starts, np.nan)
+    result["status"].fill(9)
+    result["status"][overlap] = 10
+    result["counts"].fill(np.nan)
+    ids = np.flatnonzero(usable)
+    done = n - len(ids)
+    if done:
+        totals = data[..., active[0]:active[1]].sum(-1, dtype=np.float64).reshape(-1)
+        result["status"][~usable & ((totals < cfg.min_counts) | (totals == 0))] = 1
+        if progress:
+            progress(done, n)
+    backends, notes = [], []
+    if len(ids):
+        order = ids[np.argsort(starts[ids], kind="stable")]
+        breaks = np.flatnonzero(np.diff(starts[order])) + 1
+        # Bound non-contiguous spatial gathers while allowing many GPU rows
+        # in the same fit. Never copy the whole image per distinct peak.
+        batch = max(1, (32 << 20) // (data.shape[-1] * data.dtype.itemsize))
+        for group in np.split(order, breaks):
+            control = replace(cfg, start=int(starts[group[0]]))
+            for offset in range(0, len(group), batch):
+                fit._check(cancel)
+                index = group[offset:offset+batch]
+                rows = data[np.unravel_index(index, shape)] if shape else data[np.newaxis, :]
+
+                def advance(i, _):
+                    if progress:
+                        progress(done + i, n)
+
+                solved = fit.fit_map(rows, control, advance, cancel)
+                done += len(index)
+                for name, values in solved.maps.items():
+                    result[name][index] = values
+                if solved.backend not in backends:
+                    backends.append(solved.backend)
+                if solved.note and solved.note not in notes:
+                    notes.append(solved.note)
+    else:
+        notes.append("自动峰门不可用，未运行数值求解；请检查计数、峰位与时间窗。")
+    fit._check(cancel)
+    return fit.MapResult({k: v.reshape(shape) for k, v in result.items()},
+                         "+".join(backends) or "none", " / ".join(notes))

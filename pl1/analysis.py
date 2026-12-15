@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from . import exports, fit
+from . import exports, fit, gating
 from .reader import Dataset
 
 
@@ -24,9 +24,10 @@ class Settings:
     """One reproducible fit request. Gate endpoints are zero-based native bins."""
     fit: fit.FitConfig
     radius: int = 0
+    gate_mode: str = "manual"
 
     def dump(self):
-        return {**asdict(self.fit), "radius": self.radius}
+        return {**asdict(self.fit), "radius": self.radius, "gate_mode": self.gate_mode}
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,14 @@ def _real(value, label, *, low=0, optional=False):
 
 def make_settings(dataset: Dataset, params: dict) -> Settings:
     length = dataset.counts.shape[-1]
-    start = _int(params.get("start", 0), 0, length - 1, "起始 bin")
-    stop = _int(params.get("stop", length), 1, length, "结束 bin")
+    active = dataset.metadata.get("active_bins") or [0, length]
+    mode = params.get("gate_mode", "manual")
+    if mode not in gating.MODES:
+        raise ValueError("未知的拟合区间模式")
+    start = _int(params.get("start", active[0]), 0, length - 1, "起始 bin")
+    stop = _int(params.get("stop", active[1]), 1, length, "结束 bin")
+    if not (active[0] <= start < active[1] and active[0] < stop <= active[1]):
+        raise ValueError(f"拟合区间须在有效采集区 [{active[0]}, {active[1]}) 内；区间外填充道不是实测零计数")
     components = _int(params.get("components", 1), 1, 3, "指数项数")
     rebin = _int(params.get("rebin", 1), 1, length, "时间合并")
     iters = _int(params.get("max_iter", 80), 2, 800, "最大迭代次数")
@@ -72,18 +79,21 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
     # Not enough observations for the fit and at least one residual degree of freedom.
     fixed = _real(params.get("background"), "固定背景", optional=True)
     minimum = 2 * components + int(fixed is None) + 1
-    if stop <= start or math.ceil((stop - start) / rebin) < minimum:
+    if mode == "manual" and (stop <= start or math.ceil((stop - start) / rebin) < minimum):
         raise ValueError(f"拟合窗口过窄，至少需要 {minimum} 个合并后的时间点。请扩大区间或提高 Res。")
     tau_min = _real(params.get("tau_min_ns"), "τ 下界", optional=True)
     tau_max = _real(params.get("tau_max_ns"), "τ 上界", optional=True)
     if tau_min == 0 or tau_max == 0 or (tau_min and tau_max and tau_min >= tau_max):
         raise ValueError("τ 范围应满足 0 < 下界 < 上界")
-    return Settings(fit.FitConfig(
+    cfg = fit.FitConfig(
         dt_ns=dataset.bin_ns, start=start, stop=stop, components=components, rebin=rebin,
         min_counts=_real(params.get("min_counts", 50), "最低光子数"),
         backend=backend, tau_min_ns=tau_min, tau_max_ns=tau_max, max_iter=iters,
-        background=fixed,
-    ), _int(params.get("radius", 0), 0, 4, "空间半径"))
+        background=fixed, background_start=params.get("background_start"),
+        background_stop=params.get("background_stop"),
+    )
+    fit.validate_background(cfg, length, active, check_overlap=mode == "manual")
+    return Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode)
 
 
 def resolution_options(n: int):
@@ -118,12 +128,12 @@ def _cancelled(fn):
         raise fit.FitCancelled("拟合已取消")
 
 
-def _spatial_map(data, settings, progress, cancel):
+def _spatial_map(data, settings, progress, cancel, active, global_peak):
     """Tile a neighbourhood fit by rows to bound RAM; never crop its halo."""
     r = settings.radius
     h, w, n = data.shape
     if not r:
-        return fit.fit_map(data, settings.fit, progress=progress, cancel=cancel)
+        return gating.apply(data, settings.fit, settings.gate_mode, active, global_peak, progress, cancel)
     height = max(1, (16 << 20) // max(1, w * n * 8))
     full = {}
     backends = []
@@ -155,9 +165,9 @@ def _spatial_map(data, settings, progress, cancel):
                 target = areas == area
                 cfg = replace(settings.fit, background=settings.fit.background * int(area))
                 src = tile[target]
-            res = fit.fit_map(src, cfg, progress=advance, cancel=cancel)
+            res = gating.apply(src, cfg, settings.gate_mode, active, global_peak, advance, cancel)
             offset += src.size // n
-            if res.backend not in backends:
+            if res.backend != "none" and res.backend not in backends:
                 backends.append(res.backend)
             if res.note and res.note not in notes:
                 notes.append(res.note)
@@ -165,7 +175,7 @@ def _spatial_map(data, settings, progress, cancel):
                 if key not in full:
                     full[key] = np.empty((h, w), dtype=values.dtype)
                 full[key][first:last][target] = values
-    return fit.MapResult(maps=full, backend="+".join(backends), note=" / ".join(notes))
+    return fit.MapResult(maps=full, backend="+".join(backends) or "none", note=" / ".join(notes))
 
 
 def _safe(value):
@@ -191,6 +201,8 @@ _METRICS = {
     "counts": ("窗口光子数", "Gated counts", "counts", "viridis"),
     "tau_amp": ("振幅加权寿命", "Amplitude-weighted lifetime", "ns", "inferno"),
     "tau_int": ("强度加权寿命", "Intensity-weighted lifetime", "ns", "inferno"),
+    "peak_bin": ("自动峰位", "Detected peak", "native bin", "cividis"),
+    "gate_start": ("实际拟合起点", "Actual fit start", "native bin", "cividis"),
     "background": ("常数背景", "Constant background", "counts/bin", "cividis"),
     "quality": ("约化偏差", "Deviance / dof", "", "cividis"),
     "bic": ("BIC", "Bayesian information criterion", "", "cividis"),
@@ -236,6 +248,38 @@ def _fractions(values, n):
     return out
 
 
+def _background_check(raw, native_model, bounds, cfg, result):
+    """Trace diagnostics in native channels, independent of plot scaling.
+
+    Late bins need not be dark. Their arithmetic means are empirical checks,
+    not baseline constraints, and the exact same checks are used on replay.
+    """
+    x0, y0, x1, y1 = bounds
+    pixels = (x1 - x0 + 1) * (y1 - y0 + 1)
+    b = result.values["background"] if result.values["valid"] else None
+
+    def region(a, z, is_reference=False):
+        obs = raw[a:z]
+        expected = b if is_reference else float(native_model[a:z].mean()) if b is not None else None
+        return dict(start=int(a), stop=int(z), counts=float(obs.sum()),
+                    zeros=int(np.count_nonzero(obs == 0)), mean=float(obs.mean()),
+                    expected=expected, drift=bool(fit.reference_drift(obs)) if len(obs) >= 8 else None)
+
+    n = cfg.stop - cfg.start
+    first = cfg.stop - min(n, max(8, n // 4))
+    edges = np.linspace(first, cfg.stop, min(3, cfg.stop - first) + 1, dtype=int)
+    late = region(first, cfg.stop) if n else None
+    reference = (region(cfg.background_start, cfg.background_stop, True)
+                 if cfg.background_width else None)
+    return dict(mode=cfg.background_mode, units="counts/native bin over selected support",
+                pixels=pixels, per_pixel=None if b is None else b / pixels,
+                per_full_group=None if b is None else b * cfg.rebin,
+                zero_groups=int(np.count_nonzero(result.observed == 0)),
+                zero_bins=int(np.count_nonzero(raw[cfg.start:cfg.stop] == 0)),
+                reference=reference, late=late,
+                blocks=[region(a, z) for a, z in zip(edges[:-1], edges[1:])])
+
+
 class Analysis:
     """All methods read a stable dataset. The caller controls publication of results."""
 
@@ -252,27 +296,28 @@ class Analysis:
         if dataset.preview_ns is not None:
             self.native["preview_ns"] = dataset.preview_ns[channel]
         self.global_trace = self.counts.sum(axis=(0, 1), dtype=np.float64)
-        self.peak = int(np.argmax(self.global_trace))
+        self.active = dataset.metadata.get("active_bins") or [0, self.n]
+        self.peak = int(gating.supported_peak(self.global_trace, self.active))
         self.resolutions = resolution_options(self.n)
         self.preferred_rebin = next((r["rebin"] for r in self.resolutions if r["res"] <= 320),
                                     self.resolutions[-1]["rebin"])
-        # Start one rebinned bin after the global peak. A tail model does not
-        # include an instrument response and should not be fit to its rise.
-        start = self.peak + self.preferred_rebin
-        active = dataset.metadata.get("active_bins") or [0, self.n]
-        if start >= active[1] - 8 * self.preferred_rebin:
-            start = active[0]
+        # A nominal global start is useful for manual edits, but local gates
+        # are always computed on the exact count support selected for fitting.
+        active = self.active
+        start = min(active[1]-1, self.peak+self.preferred_rebin) if self.peak >= 0 else active[1]-1
         self.defaults = dict(start=start, stop=active[1], components=1, min_counts=50,
                              rebin=self.preferred_rebin, radius=0, backend="auto",
-                             background=None, tau_min_ns=None, tau_max_ns=None, max_iter=80)
+                             background=None, background_start=None, background_stop=None,
+                             tau_min_ns=None, tau_max_ns=None, max_iter=80)
 
     def describe(self):
         return _safe(dict(
             source_kind="tdflim", has_trace=True, channel=self.channel,
             channels=self.dataset.channel_names, height=self.height,
             width=self.width, n=self.n, dt=self.dataset.bin_ns, peak=self.peak,
+            raw_peak=int(np.argmax(self.global_trace)),
             total=self.intensity.sum(dtype=np.uint64), meta=self.dataset.metadata,
-            defaults=self.defaults, resolutions=self.resolutions,
+            defaults={**self.defaults, "gate_mode": "local_after"}, resolutions=self.resolutions,
             native=[metric(k) for k in self.native],
         ))
 
@@ -297,22 +342,48 @@ class Analysis:
             cfg = replace(cfg, background=cfg.background * (x1 - x0 + 1) * (y1 - y0 + 1))
         return bounds, raw, cfg
 
-    def _pack_trace(self, result, bounds, raw, settings, cfg, source, point):
+    def _pack_trace(self, stored, backend, note, bounds, raw, settings, cfg, source, point):
+        actual = stored.get("gate_start", cfg.start)
+        if np.isfinite(actual):
+            cfg = replace(cfg, start=int(actual))
+            result = fit.replay_trace(raw, cfg, stored, backend, note)
+            native_parts, grouped_parts, native_model = fit.trace_components(len(raw), cfg, stored)
+        else:
+            # No usable interval: preserve the unmodified raw trace, but no
+            # invented fitted samples or placeholder fit at the window start.
+            cfg = replace(cfg, start=cfg.stop)
+            empty = np.empty(0)
+            result = fit.PointResult(stored, empty, empty, empty, empty, backend, note)
+            native_parts = np.full((cfg.components, len(raw)), np.nan)
+            grouped_parts = np.empty((cfg.components, 0))
+            native_model = np.full(len(raw), np.nan)
         values = {**result.values, **_fractions(result.values, settings.fit.components)}
-        native_parts, grouped_parts, native_model = fit.trace_components(len(raw), cfg, values)
+        lo, hi = self.active
+        local = int(gating.supported_peak(raw, self.active, stop=cfg.stop))
+        hi = cfg.stop
+        measured_peak = int(np.argmax(raw[lo:hi])) + lo if np.any(raw[lo:hi]) else None
+        gate_check = dict(mode=settings.gate_mode, measured_max=measured_peak,
+                          local_peak=None if local < 0 else local,
+                          global_peak=None if self.peak < 0 else self.peak,
+                          start=actual, stop=cfg.stop,
+                          nominal_start=settings.fit.start,
+                          before_peak=bool(local >= 0 and actual < local))
         return _safe(dict(
             raw=raw, bounds=list(bounds), center=[int(point["x"]), int(point["y"])],
             total=float(raw.sum()), values=values, source=source,
             time=result.time_ns, obs=result.observed, model=result.fitted, residual=result.residual,
             native_model=native_model, native_components=native_parts, components=grouped_parts,
-            backend=result.backend, note=result.note, settings=settings.dump(),
+            background_check=_background_check(raw, native_model, bounds, cfg, result),
+            gate_check=gate_check, backend=result.backend, note=result.note,
+            settings={**settings.dump(), "start": cfg.start},
             reason=fit.STATUS.get(int(values["status"]), "未识别状态"),
         ))
 
     def point(self, point, settings: Settings):
         bounds, raw, cfg = self._point_input(point, settings)
-        result = fit.fit_trace(raw, cfg)
-        return self._pack_trace(result, bounds, raw, settings, cfg, "live", point)
+        result = gating.apply(raw, cfg, settings.gate_mode, self.active, self.peak)
+        stored = {key: value.item() for key, value in result.maps.items()}
+        return self._pack_trace(stored, result.backend, result.note, bounds, raw, settings, cfg, "live", point)
 
     def map_point(self, point, run: MapRun):
         """Reconstruct a selected map pixel from the prior exact fit snapshot."""
@@ -322,12 +393,12 @@ class Analysis:
         y = _int(point["y"], 0, self.height-1, "Y")
         bounds, raw, cfg = self._point_input(point, run.settings)
         values = {key: value[y, x].item() for key, value in run.result.maps.items()}
-        result = fit.replay_trace(raw, cfg, values, run.result.backend, run.result.note)
-        return self._pack_trace(result, bounds, raw, run.settings, cfg, "map", point)
+        return self._pack_trace(values, run.result.backend, run.result.note, bounds, raw,
+                                run.settings, cfg, "map", point)
 
     def run(self, settings: Settings, progress=None, cancel=None):
         start = time.perf_counter()
-        result = _spatial_map(self.counts, settings, progress, cancel)
+        result = _spatial_map(self.counts, settings, progress, cancel, self.active, self.peak)
         _cancelled(cancel)
         result.maps.update(_fractions(result.maps, settings.fit.components))
         for array in result.maps.values():

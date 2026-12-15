@@ -6,7 +6,7 @@ acceptance criteria. See docs/fitting.md for the amplitude/time conventions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import isfinite
 from numbers import Integral
@@ -23,6 +23,9 @@ STATUS = {
     5: "分量不可分辨",
     6: "达到迭代上限，未收敛",
     7: "数值求解失败",
+    8: "暗窗明显不平坦，可能仍有信号",
+    9: "未定位可靠峰或峰后区间太短",
+    10: "自动拟合区与参考暗窗重叠",
 }
 
 
@@ -43,6 +46,54 @@ class FitConfig:
     tau_max_ns: float | None = None
     max_iter: int = 80
     background: float | None = None
+    background_start: int | None = None
+    background_stop: int | None = None
+
+    @property
+    def background_mode(self) -> str:
+        if self.background is not None:
+            return "fixed"
+        return "reference" if self.background_start is not None else "joint"
+
+    @property
+    def background_width(self) -> int:
+        return 0 if self.background_start is None else self.background_stop - self.background_start
+
+
+def validate_background(cfg: FitConfig, n_bins: int, active=None, *, check_overlap=True):
+    """A reference is an extra set of measured bins, not a second use of the tail."""
+    if cfg.background is not None and (isinstance(cfg.background, (bool, np.bool_))
+                                      or not isfinite(cfg.background) or cfg.background < 0):
+        raise ValueError("固定背景应为每个原始时间道的非负计数")
+    a, b = cfg.background_start, cfg.background_stop
+    if a is None and b is None:
+        return
+    if cfg.background is not None:
+        raise ValueError("固定背景与参考暗窗不可同时指定")
+    if any(not isinstance(i, Integral) or isinstance(i, (bool, np.bool_)) for i in (a, b)):
+        raise ValueError("参考暗窗需要两个原始时间道整数端点")
+    lo, hi = (0, n_bins) if active is None else active
+    if not (0 <= a < b <= n_bins and lo <= a < b <= hi and b - a >= 8):
+        raise ValueError(f"参考暗窗须在有效采集区 [{lo}, {hi}) 内，至少 8 个原始道，不能使用填充道")
+    if check_overlap and a < (n_bins if cfg.stop is None else cfg.stop) and b > cfg.start:
+        raise ValueError("参考暗窗不可与拟合窗口重叠；请先将拟合终点移至暗窗起点之前，或选择峰前无信号区")
+
+
+def reference_drift(counts: np.ndarray) -> np.ndarray:
+    """Flag gross nonstationarity at three fixed splits of a dark reference.
+
+    Conditional on N photons from a constant Poisson process, the count up
+    to fraction f of the window is Binomial(N, f). Hoeffding + a union
+    bound gives a conservative <= 1e-5 false alarm probability per trace.
+    These are rejection diagnostics, not a test that certifies darkness.
+    """
+    n = counts.shape[-1]
+    total = counts.sum(axis=-1, dtype=np.float64)
+    flag = np.zeros_like(total, dtype=bool)
+    for j in (n // 4, n // 2, 3 * n // 4):
+        delta = counts[..., :j].sum(axis=-1, dtype=np.float64) - total * (j / n)
+        flag |= 2 * delta**2 > np.maximum(0., total) * np.log(6.e5)
+    return flag
 
 
 @dataclass
@@ -93,8 +144,7 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         raise ValueError("原始时间分辨率必须为正数（ns/道）")
     if not isfinite(cfg.min_counts) or cfg.min_counts < 0:
         raise ValueError("光子阈值须为非负有限数")
-    if cfg.background is not None and (not isfinite(cfg.background) or cfg.background < 0):
-        raise ValueError("固定背景应为每个原始时间道的非负计数")
+    validate_background(cfg, n_bins)
     lo = cfg.dt_ns * cfg.rebin * .2 if cfg.tau_min_ns is None else cfg.tau_min_ns
     hi = cfg.dt_ns * n * 10 if cfg.tau_max_ns is None else cfg.tau_max_ns
     if not (0 < lo < hi and isfinite(hi) and isfinite(cfg.dt_ns * n / lo)):
@@ -117,7 +167,7 @@ def _bin(y: np.ndarray, grid: _Grid, cfg: FitConfig) -> np.ndarray:
 
 # Parameters are logs of [A1,...Ak,tau1,...tauk,(B)]. A is the first
 # original-bin count above background at the start of the selected tail.
-def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False):
+def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False, *, reference=False):
     k = cfg.components
     pars = xp.exp(theta)
     q = cfg.dt_ns / pars[:, k:2*k, None]
@@ -132,6 +182,10 @@ def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False):
             def s(z):
                 return z * xp.exp(-z) / (-xp.expm1(-z))
             x += s(q) - s(v)
+    if reference:
+        # A single disjoint aggregate observation with expectation n_ref * B.
+        # No extrapolated signal, and no contribution to the decay time axis.
+        signal[:, :, -1] = 0.
     if cfg.background is None:
         bg = pars[:, -1:, None] * widths
         mu = signal.sum(1) + bg[:, 0]
@@ -146,10 +200,14 @@ def _model(xp, theta, left, widths, cfg: FitConfig, derivative=False):
     return mu, xp.concatenate(terms, axis=1)
 
 
-def _seed(y, grid: _Grid, cfg: FitConfig, scales, fractions):
+def _seed(y, grid: _Grid, cfg: FitConfig, scales, fractions, reference=None):
     """Initialize with a background-corrected time moment and signal areas."""
     total = y.sum(1)
-    if cfg.background is None:
+    if reference is not None:
+        # The observed mean is only a seed. The optimizer estimates B using
+        # both regions, including reference windows recording no arrivals.
+        bg = np.maximum(.2 / grid.n, reference / cfg.background_width)
+    elif cfg.background is None:
         tail = slice(-max(1, y.shape[1] // 6), None)
         rate = y[:, tail].sum(1) / grid.widths[tail].sum()
         bg = np.maximum(.2 / grid.n, .9 * rate)
@@ -187,11 +245,43 @@ def _check(cancel):
         raise FitCancelled("拟合已取消")
 
 
+def _profile_background(xp, y, signal, widths, current):
+    """Solve the nonnegative Poisson score for B conditional on A and tau.
+
+    Each observation has mean S_i + w_i*B. With A and tau held fixed the
+    score sum(y_i / (S_i / w_i + B)) - sum(w_i) decreases monotonically.
+    In particular a zero-count observation still contributes -w_i.
+    Check B=0 in linear units: the log-B gradient alone vanishes there even
+    when it is not an optimum. For positive roots use safeguarded Newton
+    on a known bracket. This step changes neither the data nor objective.
+    """
+    rate = xp.maximum(signal / widths, 1.e-140)
+    exposure = widths.sum()
+    at_zero = (y / rate).sum(1) <= exposure
+    lo = xp.zeros_like(current)
+    hi = y.sum(1) / exposure
+    b = xp.minimum(current, hi)
+    for _ in range(48):
+        inv = 1. / (rate + b[:, None])
+        ratio = y * inv
+        score = ratio.sum(1) - exposure
+        active = ~at_zero & (xp.abs(score) > 1.e-10 * exposure)
+        if not bool(xp.any(active)):
+            break
+        lo = xp.where(score > 0, b, lo)
+        hi = xp.where(score < 0, b, hi)
+        trial = b + score / xp.maximum((ratio * inv).sum(1), 1.e-100)
+        trial = xp.where((trial > lo) & (trial < hi), trial, .5 * (lo + hi))
+        b = xp.where(active, trial, b)
+    return xp.where(at_zero, 0., b)
+
+
 def _solve_batch(xp, y, seed, grid, cfg, cancel):
     """Damped Fisher scoring in log-space with a per-trace trust parameter."""
     k = cfg.components
-    left = xp.asarray(grid.left, dtype=xp.float64)
-    widths = xp.asarray(grid.widths)
+    with_ref = cfg.background_width > 0
+    left = xp.asarray(np.r_[grid.left, 0] if with_ref else grid.left, dtype=xp.float64)
+    widths = xp.asarray(np.r_[grid.widths, cfg.background_width] if with_ref else grid.widths)
     low = xp.full(grid.p, np.log(1.e-12))
     high = xp.full(grid.p, np.log(1.e30))
     low[k:2*k] = np.log(grid.lo)
@@ -209,7 +299,7 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel):
         if not active.size:
             break
         yp, th = y[active], theta[active]
-        mu, jac = _model(xp, th, left, widths, cfg, True)
+        mu, jac = _model(xp, th, left, widths, cfg, True, reference=with_ref)
         score, info = _fisher(xp, yp, mu, jac, refine=iteration >= 14)
         scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2), 1.e-16))
         h = info / (scale[:, :, None] * scale[:, None, :])
@@ -221,7 +311,7 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel):
         step = xp.linalg.solve(h + lam[:, None, None] * diag, g[..., None])[..., 0] / scale
         # Limit individual log steps, especially a background tending to 0.
         proposal = xp.clip(th + xp.clip(step, -1.5, 1.5), low, high)
-        trial = _model(xp, proposal, left, widths, cfg)
+        trial = _model(xp, proposal, left, widths, cfg, reference=with_ref)
         # Improvement in the negative log likelihood; constants cancel.
         improvement = ((mu - trial) + yp * (xp.log(trial) - xp.log(mu))).sum(1)
         accept = improvement >= 0
@@ -229,8 +319,21 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel):
         damping[active] = xp.clip(xp.where(accept, lam * .33, lam * 6), 1.e-10, 1.e12)
         # Demand a small standardized score, not just a tiny damped step.
         done[active] = xp.max(xp.abs(g), axis=1) < 2.e-5
-    mu, jac = _model(xp, theta, left, widths, cfg, True)
-    _, info = _fisher(xp, y, mu, jac)
+    if cfg.background is None:
+        signal = _model(xp, theta, left, widths, replace(cfg, background=0.), reference=with_ref)
+        b = _profile_background(xp, y, signal, widths, xp.exp(theta[:, -1]))
+        # Keep a finite tangent for the local Fisher diagnostic; publish the
+        # constrained zero, not the 1e-12 numerical log-coordinate sentinel.
+        theta[:, -1] = xp.log(xp.maximum(b, 1.e-12))
+    mu, jac = _model(xp, theta, left, widths, cfg, True, reference=with_ref)
+    if cfg.background is None:
+        mu = xp.where((b == 0)[:, None], signal, mu)
+    final_score, info = _fisher(xp, y, mu, jac)
+    if cfg.background is None:
+        # A large move to the conditional optimum must not disguise an
+        # unconverged signal fit. Check signal directions after refinement.
+        sig_scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2)[:, :2*k], 1.e-16))
+        done &= xp.max(xp.abs(final_score[:, :2*k]) / sig_scale, axis=1) < 2.e-4
     dev = 2 * xp.maximum(0., sat + (mu - y * xp.log(mu)).sum(1))
     packed = xp.concatenate((theta, dev[:, None], done[:, None], info.reshape(len(y), -1)), axis=1)
     return packed if xp is np else xp.asnumpy(packed)
@@ -243,20 +346,45 @@ _SEEDS = {
 }
 
 
-def _fit_batch(xp, y, grid, cfg, cancel):
-    target = xp.asarray(y)
+def _choose(first, second, p):
+    # Prefer the better objective, breaking numerical ties by convergence.
+    d1, d2 = first[:, p], second[:, p]
+    tied = np.abs(d2 - d1) < 1.e-7
+    better = np.where(tied, second[:, p + 1] > first[:, p + 1], d2 < d1)
+    return np.where((better | ~np.isfinite(d1))[:, None], second, first)
+
+
+def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
+    target = xp.asarray(y if reference is None else np.column_stack((y, reference)))
     best = None
     for scales, fractions in _SEEDS[cfg.components]:
-        seed = _seed(y, grid, cfg, scales, fractions)
+        seed = _seed(y, grid, cfg, scales, fractions, reference)
         candidate = _solve_batch(xp, target, seed, grid, cfg, cancel)
-        if best is None:
-            best = candidate
-        else:
-            improve = candidate[:, grid.p] < best[:, grid.p]
-            tied = np.abs(candidate[:, grid.p] - best[:, grid.p]) < 1.e-7
-            converged = candidate[:, grid.p + 1] > best[:, grid.p + 1]
-            winner = np.where(tied, converged, improve)
-            best[winner] = candidate[winner]
+        best = candidate if best is None else _choose(best, candidate, grid.p)
+    if cfg.components == 1:
+        # A few extra late photons can drive the background-corrected
+        # first moment to its lower bound. A sub-bin spike on top of a
+        # high background can then be a local, not global, optimum.
+        # Retry with an independent broad seed where this is plausible.
+        tau, initial = np.exp(best[:, 1]), np.exp(seed[:, 1])
+        narrow = cfg.dt_ns * cfg.rebin * 1.5
+        total = y.sum(1)
+        retry = ((initial <= narrow) | (tau <= narrow) | (tau >= grid.hi * .99999)
+                 | (total < grid.n * .4) | (best[:, grid.p + 1] == 0))
+        if np.any(retry):
+            _check(cancel)
+            scale = np.clip(cfg.dt_ns * grid.n / 25., grid.lo, grid.hi)
+            q = cfg.dt_ns / scale
+            area = np.expm1(-grid.n * q) / np.expm1(-q)
+            photons = total[retry]
+            bg = .7 * photons / grid.n if cfg.background is None else cfg.background
+            amp = np.maximum(photons - grid.n * bg, .02 * photons) / area
+            fields = [amp, np.full(len(amp), scale)]
+            if cfg.background is None:
+                fields.append(bg)
+            alternative = np.log(np.column_stack(fields))
+            other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg, cancel)
+            best[retry] = _choose(best[retry], other, grid.p)
     return best
 
 
@@ -279,7 +407,11 @@ def cuda_status() -> tuple[bool, str]:
         if not (np.all(gpu[:, grid.p + 1]) and
                 np.allclose(ref[:, :grid.p], gpu[:, :grid.p], rtol=5.e-4, atol=5.e-4)):
             return False, "CUDA 双指数校验未通过"
-        return True, "CUDA · CuPy CPU/GPU 数值自检通过"
+        props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
+        model = props.get("name", "NVIDIA GPU")
+        if isinstance(model, bytes):
+            model = model.decode("utf-8", errors="replace")
+        return True, f"CUDA · {model} · CuPy CPU/GPU 数值自检通过"
     except ImportError:
         return False, "未安装可用的 CuPy / CUDA 运行库"
     except Exception as exc:
@@ -314,7 +446,10 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     invdiag = np.sum(vec**2 / np.maximum(eigen[:, None, :], 1.e-14), axis=-1)
     se_log = np.sqrt(invdiag) / scale
     a, tau = pars[:, :k], pars[:, k:2*k]
-    bg = pars[:, -1] if cfg.background is None else np.full(len(result), cfg.background)
+    if cfg.background is None:
+        bg = np.where(pars[:, -1] <= 1.00001e-12, 0., pars[:, -1])
+    else:
+        bg = np.full(len(result), cfg.background)
     err = tau * se_log[:, k:2*k]
     order = np.argsort(tau, axis=1)
     a, tau, err = [np.take_along_axis(z, order, axis=1) for z in (a, tau, err)]
@@ -333,8 +468,9 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     out["valid"][ix] = True
     a, tau, err = a[keep], tau[keep], err[keep]
     out["background"][ix] = bg[keep]
-    out["quality"][ix] = dev[keep] / (len(grid.left) - p)
-    out["bic"][ix] = dev[keep] + p * np.log(len(grid.left))
+    observations = len(grid.left) + int(cfg.background_width > 0)
+    out["quality"][ix] = dev[keep] / (observations - p)
+    out["bic"][ix] = dev[keep] + p * np.log(observations)
     if k == 1:
         out["tau_amp"][ix] = out["tau_int"][ix] = tau[:, 0]
     else:
@@ -346,13 +482,43 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
         out[f"tau_se_{i+1}"][ix] = err[:, i]
 
 
+def _early_excess(y, total, grid, fixed):
+    """Detect short, real tails even when a wide background dilutes the mean.
+
+    Under a flat Poisson null, given total N, the first w native channels
+    contain Binomial(N,w/n) photons. A one-sided Chernoff bound with a
+    six-window union correction supplements the existing centroid screen.
+    A prescribed B must also admit net early signal above its own Poisson
+    null, not merely a higher first-bin count relative to the rest.
+    """
+    strong = np.zeros(len(y), dtype=bool)
+    threshold = np.log(6 / 1.e-3)
+    n = np.maximum(total, 1.e-100)
+    for j in (1, 2, 4, 8, 16, 32):
+        if j >= y.shape[1]:
+            break
+        w = grid.widths[:j].sum()
+        f = w / grid.n
+        k = np.maximum(y[:, :j].sum(1), 0.)
+        other = np.maximum(total - k, 0.)
+        d = k * np.log(np.maximum(k/n, 1.e-150)/f)
+        d += other * np.log(np.maximum(other/n, 1.e-150)/(1.-f))
+        early = (k > n*f) & (d > threshold)
+        if fixed is not None and fixed > 0:
+            null = fixed*w
+            d_fixed = k*np.log(np.maximum(k, 1.e-150)/null) - k + null
+            early &= (k > null) & (d_fixed > threshold)
+        strong |= early
+    return strong
+
+
 def _run(data, cfg, grid, xp, progress, cancel):
     shape = data.shape[:-1]
     size = int(np.prod(shape))
     out = _empty(size, cfg.components)
     budget = 1_048_576 if xp is not np else 131_072
     contiguous = data.reshape(size, -1) if data.flags.c_contiguous or not shape else None
-    width = data.shape[-1] if contiguous is None else grid.n
+    width = data.shape[-1] if contiguous is None else grid.n + cfg.background_width
     chunk = max(1, min(2048 if xp is not np else 256,
                        budget // max(width, len(grid.left)*cfg.components)))
     for start in range(0, size, chunk):
@@ -376,10 +542,21 @@ def _run(data, cfg, grid, xp, progress, cancel):
         decay = shift > 2 * np.sqrt(var * np.maximum(total, 0))
         if cfg.background is not None:
             decay &= total > cfg.background * grid.n
-        out["status"][sl] = np.select([~good, low, ~decay], [2, 1, 3], default=7)
-        fit = good & ~low & decay
+        missed = good & ~low & ~decay
+        if np.any(missed):
+            decay[missed] = _early_excess(y[missed], total[missed], grid, cfg.background)
+        reference = None
+        drift = np.zeros(len(y), dtype=bool)
+        if cfg.background_width:
+            window = source[:, cfg.background_start:cfg.background_stop]
+            reference = window.sum(1, dtype=np.float64)
+            good &= np.isfinite(reference) & (window >= 0).all(1)
+            drift = reference_drift(window)
+        out["status"][sl] = np.select([~good, low, ~decay, drift], [2, 1, 3, 8], default=7)
+        fit = good & ~low & decay & ~drift
         if np.any(fit):
-            result = _fit_batch(xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel)
+            extra = reference[fit] if reference is not None else None
+            result = _fit_batch(xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel, extra)
             _record(out, rows[fit], result, grid, cfg)
         if progress:
             progress(sl.stop, size)
@@ -412,7 +589,7 @@ def fit_map(
             except Exception as exc:
                 if cfg.backend == "cuda":
                     raise RuntimeError(f"CUDA 拟合中断（{type(exc).__name__}）") from exc
-                reason = f"CUDA 计算失败（{type(exc).__name__}），整幅重新计算"
+                reason = f"CUDA 计算失败（{type(exc).__name__}），当前求解批次改用 CPU 重算"
         if cfg.backend == "cuda":
             raise RuntimeError(reason)
         note = reason + "；已使用 CPU"
@@ -444,9 +621,9 @@ def replay_trace(y, cfg: FitConfig, values: dict, backend: str, note: str = "") 
     fitted = np.full(observed.shape, np.nan)
     if values["valid"]:
         pars = [values[f"{key}_{i+1}"] for key in ("amp", "tau") for i in range(cfg.components)]
-        if cfg.background is None:
-            pars.append(values["background"])
-        fitted = _model(np, np.log([pars]), grid.left, grid.widths, cfg)[0]
+        # Replay the stored rate, including an exact boundary optimum B=0.
+        frozen = replace(cfg, background=values["background"])
+        fitted = _model(np, np.log([pars]), grid.left, grid.widths, frozen)[0]
     return PointResult(values, time_ns, observed, fitted, observed - fitted, backend, note)
 
 

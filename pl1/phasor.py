@@ -1,9 +1,10 @@
-"""Unfitted, pixel-resolved FLIM phasors on recorded TCSPC bin centres.
+"""Measured decay projections and an explicitly separate TIFF coordinate map.
 
 A Fourier coordinate (not a lifetime) is valid without knowing the laser
 repetition rate. The period defaults to the span of the original record, never
 the macrotime clock or the width of a selected subwindow. No IRF correction is
-implied, including when a period is explicitly supplied.
+implied, including when a period is explicitly supplied. A lifetime-only TIFF
+has no time axis; it always requires a user-supplied period or frequency.
 """
 from __future__ import annotations
 
@@ -94,3 +95,49 @@ def phasor_payload(decay, dt_ns, *, period_ns=None, start=0, stop=None,
                   irf_corrected=False, frequency_mhz=1000 * h / period)
     return dict(shape=[ny, nx], config=config, valid=int(np.isfinite(g).sum()),
                 g=_encode(g), s=_encode(s), count=_encode(count))
+
+
+def lifetime_phasor_payload(lifetime_ns, *, period_ns=None, repetition_mhz=None, harmonic=1):
+    """Place a numerical lifetime on the ideal *continuous* single-decay arc.
+
+    This is a change of coordinates, not a Fourier measurement. There is no
+    decay cube, no photon field, no gate/IRF recovery and no inferred period.
+    A positive lifetime gives one vote irrespective of the displayed LUT.
+    """
+    image = np.asarray(lifetime_ns)
+    if image.ndim != 2 or not image.size or image.dtype.kind not in "iuf":
+        raise ValueError("需要单幅 Y × X 寿命数值图，单位 ns。")
+    if image.size > 4_194_304 or max(image.shape) > 8192:
+        raise ValueError("交互相量图支持至多 4194304 像素，单边最多 8192 像素。")
+    if (period_ns is None) == (repetition_mhz is None):
+        raise ValueError("请填写实际激发周期（ns）或重复频率（MHz），二选一。")
+    h = _integer(harmonic, "谐波阶数", 1, 256)
+    if period_ns is not None:
+        period = _number(period_ns, "激发周期 (ns)", 1e-12, 1e18)
+        repetition = 1000.0 / period
+        source = "manual_period_ns"
+    else:
+        repetition = _number(repetition_mhz, "重复频率 (MHz)", 1e-15, 1e15)
+        period = 1000.0 / repetition
+        source = "manual_repetition_mhz"
+    tau = image.astype(np.float64, copy=False)
+    valid = np.isfinite(tau) & (tau > 0)
+    g = np.full(tau.shape, np.nan)
+    s = np.full(tau.shape, np.nan)
+    # TIFF values can span the full float32 range. For u > 1 evaluate at
+    # 1/u, keeping large lifetimes finite and avoiding squared overflow.
+    scale = 2 * np.pi * h / period
+    small = valid & (tau <= 1 / scale)
+    large = valid & ~small
+    u = tau[small] * scale
+    g[small] = 1.0 / (1.0 + u * u)
+    s[small] = u * g[small]
+    inv = (1 / scale) / tau[large]
+    g[large] = inv * inv / (1.0 + inv * inv)
+    s[large] = inv / (1.0 + inv * inv)
+    config = dict(source="lifetime_tiff_ns", method="monoexponential_equivalent",
+                  measured=False, lifetime_units="ns", harmonic=h, period_ns=period,
+                  period_source=source, repetition_mhz=repetition,
+                  frequency_mhz=h * repetition, valid_rule="finite_positive")
+    return dict(shape=list(tau.shape), config=config, valid=int(valid.sum()),
+                g=_encode(g), s=_encode(s), lifetime_ns=_encode(tau))

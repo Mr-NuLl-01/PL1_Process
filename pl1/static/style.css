@@ -375,3 +375,31 @@ input[type=checkbox] {accent-color:var(--accent);height:16px;width:16px;margin:0
 dialog:has(.figure-editor){width:min(950px,calc(100vw - 48px))}
 dialog:has(#ffs-panel){width:min(865px,calc(100vw - 48px))}
 #ffs-chart{width:min(100%,685px);margin-inline:auto}
+
+/* Quantitative decay inspection, without changing the fit or export. */
+#gate-mode {margin-bottom:7px}
+.bg-tip {font-size:11.5px;line-height:1.5;color:var(--muted);margin-top:5px}
+.bg-tip.bad {color:var(--error)}
+#bg-ref,#bg-fix:not([hidden]) {margin-top:7px}
+#bg-fix:not([hidden]) {display:block}
+#bg-tail,#cuda-guide {padding:3px 0;font-size:11.5px;text-align:left}
+#cuda-guide {margin-top:calc(3px - var(--gap));margin-bottom:4px;display:flex}
+.legend .base {width:13px;border-top:2px dashed #008477;margin-left:6px}
+#trace-expand {color:#3d56b8;background:#edf1ff;border-radius:7px;padding:5px 7px;font-size:11.5px;gap:5px}
+#trace-expand:hover {background:#e3e8ff}
+#trace-expand [data-icon]{width:13px;height:13px}
+.trace-info .bg-result b {color:#007467}
+.trace-info .bad {white-space:normal;text-align:left}
+.trace-info .quiet {font-size:11px}
+dialog.wide:has(#trace-detail) {width:min(1260px,96vw);max-height:96vh}
+.inspect-controls {display:grid;align-items:end;gap:12px;grid-template-columns:155px 90px 84px 110px minmax(120px,1fr) auto}
+.inspect-controls input[type=range] {display:block;width:100%;padding:0;accent-color:var(--accent);height:var(--field-h)}
+.inspect-top {margin-top:16px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--second)}
+.inspect-stage {width:100%;height:clamp(240px,48vh,630px);position:relative;margin-top:10px}
+#trace-detail {width:100%;height:100%;display:block;cursor:crosshair;outline-offset:2px}
+#trace-cross {pointer-events:none;position:absolute;top:2px;bottom:19px;border-left:1px dashed #576b92a8}
+#trace-probe {display:block;font-size:12.5px;min-height:4em;line-height:1.7;padding:6px 10px;margin:6px 0;background:#f5f7fb;color:var(--ink);border-radius:8px;font-variant-numeric:tabular-nums}
+@media(max-width:1480px){.trace-info .quiet,#trace-desc {display:none}}
+@media(max-width:1310px){.decay .legend {display:none}.trace-info {gap:9px}}
+@media(max-width:1130px){.trace-info .minor {display:none}}
+@media(max-width:860px){.inspect-controls {grid-template-columns:1fr 1fr 1fr}}

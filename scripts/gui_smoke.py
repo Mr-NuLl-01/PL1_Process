@@ -23,7 +23,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from pl1.examples import make_examples
+from pl1.examples import make_examples, _archive, _setup
 from pl1.reader import load_dataset
 
 
@@ -190,6 +190,7 @@ def exercise(page, temp, screens):
         with bundle.open("intensity.csv") as source:
             np.testing.assert_array_equal(np.loadtxt(source, delimiter=","), load_dataset(raw).intensity(1))
     exercise_v2(page,temp,screens)
+    exercise_v21(page, temp, screens)
     page.click("#settings")
     page.click("#quit")
     page.click("#exit")
@@ -271,7 +272,28 @@ def exercise_v2(page, temp, screens):
     page.click("#exp-phasor")
     page.wait_for_selector("#ph-stage",state="visible")
     assert "5,120" in page.inner_text("#ph-count")
+    page.click("#ph-suggest")
     screenshot("07-phasor")
+    for scope, dims in (("full",(2304,976)), ("density",(1388,1016))):
+        page.select_option("#ph-scope",scope)
+        for ext in ("svg","png"):
+            with page.expect_download() as recording:
+                page.click("#ph-"+ext)
+            asset = temp/recording.value.suggested_filename
+            recording.value.save_as(asset)
+            if ext=="png":
+                with Image.open(asset) as image:
+                    assert image.size==dims
+                    image.verify()
+            else:
+                from xml.etree import ElementTree as ET
+                root = ET.parse(asset).getroot()
+                record = json.loads(root.find("{*}metadata").text)
+                assert record["scope"]==scope and all(record["gates"])
+                assert len(root.findall(".//{*}circle"))>=3
+                assert (root.find(".//*[@id='ph-spatial']") is None)==(scope=="density")
+                assert (root.find(".//*[@id='ph-window']") is None)==(scope=="density")
+                assert root.find(".//*[@id='ph-plot']") is not None
     with page.expect_download() as d:
         page.click("#ph-csv")
     path=temp/d.value.suggested_filename;d.value.save_as(path)
@@ -302,7 +324,203 @@ def exercise_v2(page, temp, screens):
     saved=download(page,temp,"csv",0)
     np.testing.assert_array_equal(np.loadtxt(saved,delimiter=","),a)
     page.click("#experiment-menu")
-    assert page.is_disabled("#exp-phasor")
+    assert not page.is_disabled("#exp-phasor") and page.is_disabled("#exp-moments")
+    page.click("#exp-phasor")
+    page.wait_for_selector("#ph-frequency")
+    assert page.is_hidden("#ph-stage") and page.query_selector("#ph-bg") is None
+    page.click("#ph-run")
+    assert "任选" in page.inner_text("#ph-alert")
+    page.fill("#ph-frequency","80")
+    with page.expect_response("**/api/phasor") as resp:
+        page.click("#ph-run")
+    eq=resp.value.json()
+    assert eq["config"]["period_ns"]==12.5 and "count" not in eq
+    page.wait_for_selector("#ph-stage",state="visible")
+    assert "非实测" in page.inner_text("#ph-info")
+    assert "2,581" in page.inner_text("#ph-count")
+    page.click("#ph-suggest")
+    screenshot("09b-equivalent")
+    with page.expect_download() as d:
+        page.click("#ph-csv")
+    f=temp/d.value.suggested_filename
+    d.value.save_as(f)
+    rows=list(csv.DictReader(io.StringIO(f.read_text(encoding="utf-8-sig"))))
+    assert len(rows)==a.size and "raw_window_counts" not in rows[0]
+    assert rows[0]["valid"]=="0" and rows[0]["source_lifetime_ns"]=="0"
+    assert rows[20*63+14]["g"]==rows[20*63+14]["source_lifetime_ns"]==""
+    for x,y in ((3,5),(54,3),(42,39)):
+        row=rows[y*63+x]
+        assert row["method"]=="monoexponential_equivalent" and row["measured"]=="0"
+        assert float(row["source_lifetime_ns"])==a[y,x]
+        z = 1 / (1 - 2j * np.pi * float(a[y,x]) / 12.5)
+        np.testing.assert_allclose(complex(float(row["g"]),float(row["s"])),z,atol=1e-14)
+    assert all(any(row["gate_"+l]=="1" for row in rows) for l in "ABC")
+    for scope,dims in (("full",(2304,976)),("density",(1388,1016))):
+        page.select_option("#ph-scope",scope)
+        for ext in ("svg","png"):
+            with page.expect_download() as got:
+                page.click("#ph-"+ext)
+            asset = temp/got.value.suggested_filename
+            got.value.save_as(asset)
+            if ext=="png":
+                with Image.open(asset) as image:
+                    assert image.size==dims
+                    image.verify()
+            else:
+                root = ET.parse(asset).getroot()
+                rec = json.loads(root.find("{*}metadata").text)
+                assert all(rec["gates"]) and rec["scope"]==scope
+                assert rec["config"]["measured"] is False and "channel" not in rec
+                assert "not measured" in asset.read_text() and "counts" not in asset.read_text()
+                assert ("Lifetime (ns)" in asset.read_text())==(scope=="full")
+    page.fill("#ph-period","25")
+    assert page.input_value("#ph-frequency")=="" and page.is_disabled("#ph-csv")
+    page.fill("#ph-h","2")
+    with page.expect_response("**/api/phasor") as resp:
+        page.click("#ph-run")
+    alternate=resp.value.json()
+    assert alternate["config"]["frequency_mhz"]==80 and alternate["g"]==eq["g"]
+    page.wait_for_function("() => !document.querySelector('#ph-csv').disabled")
+    page.click("#d-close")
+    page.click("#tiff-phasor")
+    page.wait_for_selector("#ph-period")
+    assert page.is_hidden("#ph-stage")
+    page.click("#d-close")
+
+
+def exercise_v21(page, temp, screens):
+    """Drive actual pixels, resolution changes and read-only display transforms."""
+    x = np.arange(1024)
+    t = x-140
+    profile = 1.3*np.where(t<0,np.exp(-.5*(t/2.3)**2),np.exp(-t/31))+.122
+    # 159 photons at the centre; a bright synthetic arc on its left arrives
+    # earlier, so the two gate policies must give different origins.
+    xx, yy = np.meshgrid(np.arange(16), np.arange(12))
+    early = (xx-2)**2 + (yy-6)**2 < 9
+    onset = np.where(early,122,140)[...,None]
+    u = x-onset
+    signal = np.where(u<0,np.exp(-.5*(u/2.3)**2), np.exp(-u/(21+yy[...,None])))
+    counts = np.random.default_rng(260).poisson(
+        np.where(early,120,6+xx)[...,None]*signal+.122)[None].astype("<u2")
+    counts[0,6,8] = np.random.default_rng(95).poisson(profile)
+    raw = temp/"Pulse_1024.iss-tdflim"
+    raw.write_bytes(_archive(counts,102.4))
+    raw.with_suffix(".set").write_bytes(_setup(counts.shape,102.4))
+    page.click("#open")
+    with page.expect_file_chooser() as choice:
+        page.click("#choose")
+    choice.value.set_files([raw,raw.with_suffix(".set")])
+    wait_run(page, "/192")
+    assert page.input_value("#gate-mode")=="local_after"
+    assert page.input_value("#rebin")=="4" and page.input_value("#start")=="146"
+    assert "159" in page.inner_text("#trace-desc")
+    page.click('#yscale [data-value="linear"]')
+    def shot(stem, width=1500, height=950):
+        page.set_viewport_size({"width":width, "height":height})
+        page.evaluate("() => new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+        page.mouse.move(0,0)
+        if screens:
+            page.screenshot(path=screens/(stem+".png"))
+        assert page.evaluate("()=>document.documentElement.scrollWidth<=innerWidth")
+    shot("10-res256",1280,720)
+    for rebin, name, size in [("2","11-res512",(1366,768)),("1","12-res1024",(1500,950))]:
+        with page.expect_response("**/api/point") as reply:
+            page.select_option("#rebin",rebin)
+        trace = reply.value.json()
+        assert trace["settings"]["start"]==142+int(rebin)
+        assert trace["values"]["valid"] and .08<trace["values"]["background"]<.18
+        assert trace["background_check"]["zero_bins"]>700
+        page.wait_for_function("()=>document.querySelector('#trace-density').textContent.includes('均值')")
+        shot(name,*size)
+    assert trace["raw"]==counts[0,6,8].tolist()
+    assert trace["settings"]["start"]==143
+    # Test the display transformation itself inside the real frontend bundle.
+    # Reconstruct every aggregate from the unmodified binned data.
+    status = page.evaluate("""async t=>{
+      const {traceDisplay}=await import('./plots.js');
+      for(const width of [256,480,800,1200])
+        for(const mode of ['auto','fit','native','mean4','mean16']){
+          const d=traceDisplay(t,[0,1024],width,{mode});
+          if (d.bins.length!==1024 || (mode==='auto' && d.block<=1))return false;
+          let n=0;
+          for(const v of d.groups){
+            if(v.i!==n || v.stop-v.i!==v.size)return false;
+            const obs=t.raw.slice(v.i,v.stop);
+            if(Math.abs(obs.reduce((a,b)=>a+b,0)/v.size-v.y)>1e-9)return false;
+            if(v.role==='fit'){
+              const mu=t.native_model.slice(v.i,v.stop).reduce((a,b)=>a+b,0)/v.size;
+              if(Math.abs(mu-v.mu)>1e-8 || Math.abs(v.y-v.mu-v.residual)>1e-8)return false;
+            }
+            n=v.stop;
+          }
+          if(n!==1024)return false;
+        }
+      return true;
+    }""",trace)
+    assert status
+    page.click("#trace-expand")
+    page.wait_for_selector("#trace-detail")
+    shot("13-mean-overview",1366,768)
+    page.select_option("#trace-view","native")
+    page.select_option("#trace-zoom","16")
+    page.select_option("#trace-scale","log")
+    page.fill("#trace-from","800")
+    page.locator("#trace-from").press("Tab")
+    assert "[800, 864)" in page.inner_text("#trace-window")
+    page.focus("#trace-detail")
+    page.keyboard.press("ArrowRight")
+    assert "原生计数" in page.inner_text("#trace-probe")
+    shot("14-native-log",1280,720)
+    page.click("#trace-center")
+    assert "[110, 174)" in page.inner_text("#trace-window")
+    page.click("#d-close")
+    with download(page,temp,"trace").open(encoding="utf-8-sig") as f:
+        lines=list(csv.DictReader(f))
+    assert len(lines)==1024
+    assert [float(line["raw_counts"]) for line in lines]==trace["raw"]
+    with page.expect_response("**/api/point") as resp:
+        page.select_option("#gate-mode","local_peak")
+    assert resp.value.json()["settings"]["start"]==142
+    with page.expect_response("**/api/point") as resp:
+        page.select_option("#gate-mode","shared")
+    assert resp.value.json()["gate_check"]["before_peak"]
+    with page.expect_response("**/api/point") as resp:
+        page.fill("#start","151")
+        page.locator("#start").press("Tab")
+    assert resp.value.json()["settings"]["gate_mode"]=="manual"
+    page.select_option("#bg-mode","reference")
+    with page.expect_response("**/api/point") as resp:
+        page.click("#bg-tail")
+    dark = resp.value.json()
+    assert dark["settings"]["stop"]==896
+    assert dark["background_check"]["reference"]["zeros"]>70
+    page.click("#details")
+    assert "参考暗窗" in page.inner_text("#bg-diagnostics")
+    shot("15-background-check",1500,950)
+    page.click("#d-close")
+    page.select_option("#bg-mode","fixed")
+    with page.expect_response("**/api/point") as resp:
+        page.fill("#background","0.122")
+        page.locator("#background").press("Tab")
+    assert resp.value.json()["values"]["background"]==.122
+    page.click("#fit-map")
+    wait_run(page,"/192")
+    page.keyboard.down("Shift")
+    with page.expect_response("**/api/point") as resp:
+        drag(page,"#map0",.31,.38,.66,.61)
+    page.keyboard.up("Shift")
+    roi=resp.value.json()
+    assert roi["background_check"]["pixels"]>1
+    assert abs(roi["background_check"]["per_pixel"]-.122)<1e-10
+    shot("16-region",1500,950)
+    page.keyboard.press("Escape")
+    page.click("#cuda-guide")
+    assert "install_cuda12.cmd" in page.inner_text("#d-body")
+    shot("17-cuda-help",1366,768)
+    page.click("#d-close")
+    page.click("#help-menu")
+    assert "拟合全图" in page.inner_text("#d-body")
+    assert "CUDA" in page.inner_text("#d-body")
     page.click("#d-close")
 
 
@@ -335,7 +553,8 @@ def run(options):
                     assert app.wait(timeout=10) == 0
                     print(f"Chromium {browser.version}: linked maps / point / ROI / gate / channels / "
                           "cancel / reference / TIFF-only mode / calibrated PNG+SVG / distributions / "
-                          "map snapshot / phasor / FFS / no external page requests: PASS")
+                          "map snapshot / measured and lifetime-equivalent phasor CSV+PNG+SVG (full and g-s) / FFS / 1024-bin sparse data / "
+                          "adaptive and manual gates / dark reference / CUDA help / no external page requests: PASS")
                 finally:
                     browser.close()
         finally:

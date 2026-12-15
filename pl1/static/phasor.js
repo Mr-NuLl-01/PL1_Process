@@ -24,15 +24,17 @@ function unpack(encoded, expected) {
 function decode(packet) {
   const [height, width] = packet.shape;
   const n = width * height;
-  const g = unpack(packet.g, n), s = unpack(packet.s, n), count = unpack(packet.count, n);
-  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity, maxCount = 0;
+  const equivalent = packet.config.method === 'monoexponential_equivalent';
+  const g = unpack(packet.g, n), s = unpack(packet.s, n);
+  const native = unpack(equivalent ? packet.lifetime_ns : packet.count, n);
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity, maxNative = 0;
   for (let i = 0; i < n; i++) {
-    maxCount = Math.max(maxCount, count[i]);
+    if (Number.isFinite(native[i])) maxNative = Math.max(maxNative, native[i]);
     if (!Number.isFinite(g[i]) || !Number.isFinite(s[i])) continue;
     xmin = Math.min(xmin, g[i]); xmax = Math.max(xmax, g[i]);
     ymin = Math.min(ymin, s[i]); ymax = Math.max(ymax, s[i]);
   }
-  return {width, height, g, s, count, maxCount, n, xmin, xmax, ymin, ymax,
+  return {width, height, g, s, native, equivalent, maxNative, n, xmin, xmax, ymin, ymax,
           valid: packet.valid, config: packet.config};
 }
 
@@ -113,10 +115,10 @@ function ticks(min, max, n) {
   return Array.from({length: Math.max(0, stop - start + 1)}, (_, i) => (i + start) * step);
 }
 
-function plotBase(view, grid, zoom) {
+function plotBase(view, grid, zoom, equivalent) {
   let body = `<defs><clipPath id="ph-clip"><rect x="${P.x}" y="${P.y}" width="${P.w}" height="${P.h}"/></clipPath></defs>`;
-  body += label(P.x, 25, 'FLIM  /  Phasor density', 16, ink, 'start', 650);
-  body += label(P.x + P.w, 25, 'Ideal monoexponential reference', 12, '#4582ab', 'end');
+  body += label(P.x, 25, equivalent ? 'Lifetime TIFF  /  Equivalent g, s' : 'FLIM  /  Phasor density', 16, ink, 'start', 650);
+  body += label(P.x + P.w, 25, equivalent ? 'Monoexponential model  ·  not measured' : 'Ideal monoexponential reference', 12, '#4582ab', 'end');
   body += `<rect x="${P.x}" y="${P.y}" width="${P.w}" height="${P.h}" fill="#f7faff" stroke="#cbd8ea"/>`;
   for (const val of ticks(view.g(P.x), view.g(P.x + P.w), 7)) {
     const px = view.x(val);
@@ -184,8 +186,9 @@ function mapImage(data, mask, selection) {
   return raster(data.width, data.height, dst => {
     const gray = [228, 236, 250], overlap = [255, 214, 49];
     for (let i = 0; i < data.n; i++) {
-      // All images share a square-root stretch of the original window counts.
-      const strength = Math.sqrt(data.count[i] / (data.maxCount || 1));
+      // Display only, never weighting the density. A lifetime TIFF has no photons.
+      const native = data.native[i];
+      const strength = native>0 && Number.isFinite(native) ? Math.sqrt(native / (data.maxNative || 1)) : 0;
       const bits = mask?.bits[i] || 0;
       let channel = gray, shade = strength;
       if (selection === 'overlay') {
@@ -216,7 +219,7 @@ function renderMaps(data, gates, mask) {
       label(box.x+box.w, 263, gates[j] ? countFmt(mask.totals[j]) + ' px' : '—', 13, ink, 'end');
     body += imagePanel(data, box, uri, title, 'ph-map-' + j);
   }
-  body += label(694,412,'Window counts  ·  √ stretch',12);
+  body += label(694,412,data.equivalent ? `Lifetime  ·  √ stretch 0–${num(data.maxNative)} ns` : 'Window counts  ·  √ stretch',12);
   body += label(1128,412,'Overlap: '+countFmt(mask.multiple)+' px (yellow)',12, faint, 'end');
   return body;
 }
@@ -272,41 +275,62 @@ function download(blob, name) {
 function saveCsv(data, mask, gates, channel, series) {
   const cfg = data.config;
   // All columns are numbers or fixed labels. Do not export the host filename.
-  const fields = ['channel_1based','series_1based','dt_ns','start_bin','stop_exclusive',
-                  'period_ns','period_source','harmonic','t0_ns','min_net','background_per_bin',
-                  'irf_corrected',...LETTERS.flatMap(l=>[l+'_g',l+'_s',l+'_radius'])];
-  const fixed = [channel,series,cfg.dt_ns,cfg.start,cfg.stop,cfg.period_ns,cfg.period_source,
-    cfg.harmonic,cfg.origin_ns,cfg.min_counts,cfg.background,0,
-    ...gates.flatMap(a => a ? [a.g,a.s,a.r] : ['','',''])].join(',');
-  const chunks = ['x,y,raw_window_counts,valid,g,s,gate_A,gate_B,gate_C,'+fields.join(',')+'\r\n'];
+  const fields = data.equivalent
+    ? ['source','method','measured','period_ns','period_source','repetition_mhz','harmonic','frequency_mhz']
+    : ['channel_1based','series_1based','dt_ns','start_bin','stop_exclusive',
+       'period_ns','period_source','harmonic','t0_ns','min_net','background_per_bin','irf_corrected'];
+  const params = data.equivalent
+    ? [cfg.source,cfg.method,0,cfg.period_ns,cfg.period_source,cfg.repetition_mhz,cfg.harmonic,cfg.frequency_mhz]
+    : [channel,series,cfg.dt_ns,cfg.start,cfg.stop,cfg.period_ns,cfg.period_source,cfg.harmonic,cfg.origin_ns,cfg.min_counts,cfg.background,0];
+  fields.push(...LETTERS.flatMap(l=>[l+'_g',l+'_s',l+'_radius']));
+  const fixed = [...params,...gates.flatMap(a => a ? [a.g,a.s,a.r] : ['','',''])].join(',');
+  const original = data.equivalent ? 'source_lifetime_ns' : 'raw_window_counts';
+  const chunks = ['x,y,'+original+',valid,g,s,gate_A,gate_B,gate_C,'+fields.join(',')+'\r\n'];
   let rows = [];
   for (let i=0; i<data.n; i++) {
     const ok = Number.isFinite(data.g[i]) && Number.isFinite(data.s[i]);
     const m = mask.bits[i];
-    rows.push([i % data.width, Math.floor(i/data.width),data.count[i], +ok, ok ? data.g[i] : '',
+    rows.push([i % data.width, Math.floor(i/data.width),Number.isFinite(data.native[i]) ? data.native[i] : '', +ok, ok ? data.g[i] : '',
       ok ? data.s[i] : '', m & 1, (m>>1)&1, (m>>2)&1, fixed].join(',') + '\r\n');
     if (rows.length === 4096) { chunks.push(new Blob(rows)); rows = []; }
   }
   chunks.push(rows.join(''));
-  download(new Blob(chunks, {type:'text/csv;charset=utf-8'}), `ch${channel}_t${series}.csv`);
+  download(new Blob(chunks, {type:'text/csv;charset=utf-8'}), data.equivalent ? 'lifetime_equivalent.csv' : `ch${channel}_t${series}.csv`);
 }
 
-function saveImage(svg, data, channel, series, png) {
-  const version = 'ch' + channel + '_t' + series;
+function saveImage(svg, data, channel, series, png, scope, gates) {
+  const density=scope==='density',w=density?694:W,h=H+(density?62:42);
+  const version = (data.equivalent?'lifetime_equivalent':'ch' + channel + '_t' + series) + (density?'_gs':'');
   const copy = svg.cloneNode(true);
   copy.removeAttribute('id');
-  copy.setAttribute('width', W);
-  copy.setAttribute('height', H + 42);
-  copy.setAttribute('viewBox', `0 0 ${W} ${H+42}`);
+  copy.setAttribute('width',w);
+  copy.setAttribute('height',h);
+  copy.setAttribute('viewBox', `0 0 ${w} ${h}`);
   copy.querySelector('#ph-marker').replaceChildren();
-  const c = data.config;
-  const legend = `Ch ${channel} / Series ${series}  ·  native [${c.start}, ${c.stop})  ·  Δt ${num(c.dt_ns)} ns  ·  T ${num(c.period_ns)} ns (${c.period_source})  ·  h ${c.harmonic}  ·  t₀ ${num(c.origin_ns)} ns  ·  b ${num(c.background)} / bin  ·  net ≥ ${num(c.min_counts)}  ·  No IRF correction`;
-  copy.insertAdjacentHTML('beforeend', `<rect x="0" y="${H}" width="${W}" height="42" fill="white"/>` + label(P.x,H+20,legend,13,ink));
+  if(density){
+    for(const id of ['ph-window','ph-spatial'])copy.querySelector('#'+id).remove();
+    copy.querySelector('rect').setAttribute('width',w);
+    copy.setAttribute('aria-label',data.equivalent?'Equivalent phasor density from lifetime, not measured':'FLIM phasor density (g, s)');
+  }
+  const c=data.config;
+  const lines=data.equivalent ? [
+    `Lifetime TIFF (ns)  ·  ideal single exponential  ·  equivalent, not a measured phasor`,
+    `T ${num(c.period_ns)} ns  ·  f ${num(c.repetition_mhz)} MHz  ·  h ${c.harmonic}  ·  h f ${num(c.frequency_mhz)} MHz`,
+  ] : [
+    `Ch ${channel} / Series ${series}  ·  native [${c.start}, ${c.stop})  ·  Δt ${num(c.dt_ns)} ns  ·  T ${num(c.period_ns)} ns (${c.period_source})  ·  h ${c.harmonic}`,
+    `t₀ ${num(c.origin_ns)} ns  ·  b ${num(c.background)} / bin  ·  net ≥ ${num(c.min_counts)}  ·  No IRF correction`,
+  ];
+  const meta=document.createElementNS('http://www.w3.org/2000/svg','metadata');
+  meta.textContent=JSON.stringify(data.equivalent ? {scope,gates,config:c} : {channel,series,scope,gates,config:c});
+  copy.prepend(meta);
+  const captions=density?lines:[lines.join('  ·  ')];
+  copy.insertAdjacentHTML('beforeend',`<rect x="0" y="${H}" width="${w}" height="${h-H}" fill="white"/>`+
+    captions.map((text,j)=>label(P.x,H+20+j*20,text,13,ink)).join(''));
   const blob = new Blob([new XMLSerializer().serializeToString(copy)], {type:'image/svg+xml;charset=utf-8'});
   if (!png) { download(blob, version+'.svg'); return; }
   const img = new Image(), url = URL.createObjectURL(blob);
   const canvas = document.createElement('canvas');
-  canvas.width = W * 2; canvas.height = (H+42) * 2;
+  canvas.width = w * 2; canvas.height = h * 2;
   return new Promise((resolve, reject) => {
     img.onload = () => {
       URL.revokeObjectURL(url);
@@ -324,29 +348,34 @@ function saveImage(svg, data, channel, series, png) {
   });
 }
 
-const panel = `
+const panel = equivalent => `
 <div id="ph-studio">
   <form id="ph-settings" autocomplete="off">
-    <div class="ph-fields">
+    ${equivalent ? `<div class="ph-fields ph-equivalent">
+      <label>激发周期 T / ns<input id="ph-period" type="number" min="1e-12" max="1e18" step="any" placeholder="与频率任选一项"></label>
+      <span>或</span>
+      <label>重复频率 f / MHz<input id="ph-frequency" type="number" min="1e-15" max="1e15" step="any" placeholder="与周期任选一项"></label>
+      <label>谐波 h<input id="ph-h" type="number" min="1" max="256" value="1" required></label>`
+    : `<div class="ph-fields">
       <label>傅里叶周期 T / ns<input id="ph-period" type="number" min="1e-12" step="any"></label>
       <label>谐波 h<input id="ph-h" type="number" min="1" max="256" value="1" required></label>
       <label>零点 t₀ / ns<input id="ph-origin" type="number" step="any" required></label>
       <label>净光子下限<input id="ph-min" type="number" min="0" value="50" step="any" required></label>
       <label>背景 / bin<input id="ph-bg" type="number" min="0" value="0" step="any" required></label>
       <label>起始 bin<input id="ph-start" type="number" min="0" value="0" required></label>
-      <label>结束（不含）<input id="ph-stop" type="number" min="3" required></label>
+      <label>结束（不含）<input id="ph-stop" type="number" min="3" required></label>`}
       <button id="ph-run" class="button primary">计算相量</button>
     </div>
   </form>
   <div class="ph-bar ph-top">
     <span id="ph-count"></span><span id="ph-info" role="status"></span>
     <span class="grow"></span>
-    <button id="ph-zero" class="text-btn" title="t₀ = 0，使用记录的绝对时间道中心">记录起点</button>
-    <button id="ph-peak" class="text-btn" title="t₀ = 全图峰值道的左边缘，并非仪器响应校准">峰值对齐</button>
+    ${equivalent ? '' : `<button id="ph-zero" class="text-btn" title="t₀ = 0，使用记录的绝对时间道中心">记录起点</button>
+    <button id="ph-peak" class="text-btn" title="t₀ = 全图峰值道的左边缘，并非仪器响应校准">峰值对齐</button>`}
   </div>
   <div id="ph-alert" role="alert" hidden></div>
   <div id="ph-stage" hidden>
-    <svg id="ph-graphic" viewBox="0 0 1152 446" role="img" aria-label="相量密度和原始计数图，点击或拖动密度图圈选，点击空间图可查看像素" font-family="${FONT}">
+    <svg id="ph-graphic" viewBox="0 0 1152 446" role="img" aria-label="${equivalent ? '等效相量密度和寿命图' : '相量密度和原始计数图'}，点击或拖动密度图圈选，点击空间图可查看像素" font-family="${FONT}">
       <rect x="0" y="0" width="1152" height="446" fill="#ffffff"/>
       <g id="ph-plot"></g>
       <g id="ph-gates" clip-path="url(#ph-clip)"></g>
@@ -377,38 +406,54 @@ const panel = `
         <small id="ph-summary"></small>
       </div>
       <span class="grow"></span>
-      <button id="ph-csv" class="button" title="逐像素 g、s、计数、三圈掩膜和参数">数据 CSV</button>
-      <button id="ph-svg" class="button" title="坐标、文字和选圈为矢量；密度与图像以像素嵌入">图版 SVG</button>
+      <button id="ph-csv" class="button" title="逐像素 g、s、${equivalent?'源寿命':'计数'}、三圈掩膜和参数">数据 CSV</button>
+      <label class="ph-resolution">导出范围<select id="ph-scope">
+        <option value="full">完整图版</option><option value="density">仅 g–s 相量图</option>
+      </select></label>
+      <button id="ph-svg"  class="button" title="坐标、文字和选圈为矢量；密度与图像以像素嵌入">图版 SVG</button>
       <button id="ph-png" class="button primary">图版 PNG</button>
     </div>
   </div>
   <div class="ph-help">
-    <b>未校正 IRF。</b>周期留空仅按原始记录跨度投影，不推断激光频率。峰值对齐使用全图峰值道左边缘。
-    蓝色半圆是理想单指数参考，截窗、噪声和仪器响应都可能使点偏离。圈选只标出像素，不判定物质或寿命。
+    ${equivalent ? `<b>等效投影，不是实测相量。</b>把原图每个有效寿命 τ 当作单指数，按 ω = 2πh / T 映射到蓝色半圆；g = 1 / (1 + (ωτ)²)，s = ωτg。
+    这能圈选相近寿命，但平均寿命不能还原多指数成分。仅取原值为正且有限的像素，忽略色标与显示归一化。`
+    : `<b>未校正 IRF。</b>周期留空仅按原始记录跨度投影，不推断激光频率。峰值对齐使用全图峰值道左边缘。
+    蓝色半圆是理想单指数参考，截窗、噪声和仪器响应都可能使点偏离。圈选只标出像素，不判定物质或寿命。`}
   </div>
 </div>`;
 
 export function openPhasor({modal, post, workspace}) {
-  if (!workspace?.n || !workspace.dt) {
-    modal('FLIM 相量图', '<p>请先打开含逐像素衰减曲线的原始数据。单幅结果图无法恢复相量。</p>');
+  const equivalent = workspace?.tiff_kind==='lifetime' && !workspace.phasor_block;
+  if (!equivalent && (!workspace?.n || !workspace.dt)) {
+    modal('FLIM 相量图', '<p>请打开带衰减曲线的 TDFlim，或将未归一化的 ns 寿命 TIFF 作为单指数等效投影。</p>');
     return;
   }
-  modal('FLIM 相量图 · 圈选回投', panel, true);
+  modal(equivalent?'寿命 TIFF · 单指数等效相量':'FLIM 相量图 · 圈选回投', panel(equivalent), true);
   const root = document.getElementById('ph-studio');
   const by = key => root.querySelector('#ph-' + key);
   const channel = workspace.channel + 1, series = (workspace.meta?.series ?? 0) + 1;
-  const peak = Number.isInteger(workspace.peak) ? workspace.peak * workspace.dt : 0;
+  const peakBin=workspace.raw_peak??workspace.peak;
+  const peak = Number.isInteger(peakBin)&&peakBin>=0 ? peakBin*workspace.dt : 0;
   const svg = by('graphic');
   const sourceEpoch = workspace.epoch;
   let data, view, grid, mask, selected = 0, zoom = false, pending = false, modified = false;
   let gates = [null, null, null], drag = null, illustrated = false;
   let marker = -1;
-  by('period').placeholder = '记录 ' + num(workspace.n * workspace.dt);
-  by('origin').value = peak;
-  by('start').max = workspace.n - 3;
-  by('stop').max = workspace.n;
-  by('stop').value = workspace.n;
-  by('peak').disabled = !Number.isInteger(workspace.peak);
+  if (equivalent) {
+    by('info').textContent='请填写采集时的周期或重复频率。两者满足 T (ns) = 1000 / f (MHz)。';
+    by('period').oninput=()=>{if(by('period').value!=='')by('frequency').value='';};
+    by('frequency').oninput=()=>{if(by('frequency').value!=='')by('period').value='';};
+    by('res').value='4';
+  } else {
+    by('period').placeholder = '记录 ' + num(workspace.n * workspace.dt);
+    by('origin').value = peak;
+    by('start').max = workspace.n - 3;
+    by('stop').max = workspace.n;
+    by('stop').value = workspace.n;
+    by('peak').disabled = !Number.isInteger(peakBin)||peakBin<0;
+    by('zero').onclick = () => { by('origin').value = 0; dirty(); };
+    by('peak').onclick = () => { by('origin').value = peak; dirty(); };
+  }
 
   function alert(message = '') {
     by('alert').textContent = message;
@@ -422,16 +467,14 @@ export function openPhasor({modal, post, workspace}) {
   function dirty() {
     modified = true;
     synced();
-    alert('参数已更改，点击「计算相量」刷新。重算后需按新坐标重新圈选。');
+    alert(data?'参数已更改，点击「计算相量」刷新。重算后需按新坐标重新圈选。':'');
   }
   by('settings').addEventListener('input', dirty);
-  by('zero').onclick = () => { by('origin').value = 0; dirty(); };
-  by('peak').onclick = () => { by('origin').value = peak; dirty(); };
 
   function redrawPlot() {
     view = viewport(data, zoom);
     grid = density(data, view, Number(by('res').value));
-    by('plot').innerHTML = plotBase(view, grid, zoom);
+    by('plot').innerHTML = plotBase(view, grid, zoom, data.equivalent);
     by('zoom').textContent = zoom ? '还原全景' : '放大点云';
     by('zoom').setAttribute('aria-pressed', String(zoom));
   }
@@ -530,8 +573,10 @@ export function openPhasor({modal, post, workspace}) {
     const names = LETTERS.filter((_,j)=>mask.bits[i] & (1<<j));
     const value = Number.isFinite(data.g[i])
       ? `g ${num(data.g[i])}　s ${num(data.s[i])}${names.length ? '　'+names.join('+') : ''}`
-      : '低于阈值或无净计数';
-    by('cursor').textContent = `X ${i%data.width}　Y ${Math.floor(i/data.width)}　${countFmt(data.count[i])} counts　${value}`;
+      : equivalent ? '非正或无效寿命，未投影' : '低于阈值或无净计数';
+    const source=equivalent ? (Number.isFinite(data.native[i]) ? 'τ '+num(data.native[i])+' ns' : 'τ —')
+                            : countFmt(data.native[i])+' counts';
+    by('cursor').textContent = `X ${i%data.width}　Y ${Math.floor(i/data.width)}　${source}　${value}`;
   }
   function gesture(point) {
     const g=view.g(point.x), s=view.s(point.y);
@@ -585,7 +630,7 @@ export function openPhasor({modal, post, workspace}) {
       try {
         if (!data || pending || modified || drag) return;
         if (format==='csv') saveCsv(data,mask,gates,channel,series);
-        else await saveImage(svg,data,channel,series,format==='png');
+        else await saveImage(svg,data,channel,series,format==='png',by('scope').value,gates);
       } catch (ex) { alert(ex.message); }
     };
   }
@@ -593,21 +638,32 @@ export function openPhasor({modal, post, workspace}) {
   async function project() {
     if (pending || !by('settings').reportValidity()) return;
     const value = key => Number(by(key).value);
-    const params = {
+    if (equivalent && by('period').value==='' && by('frequency').value==='') {
+      alert('请先填写激发周期或重复频率，两项任选一项。');
+      by('period').focus();
+      return;
+    }
+    const params = equivalent ? {
+      period_ns:by('period').value==='' ? null : value('period'),
+      repetition_mhz:by('frequency').value==='' ? null : value('frequency'),
+      harmonic:value('h'),
+    } : {
       period_ns:by('period').value === '' ? null : value('period'),
       harmonic:value('h'), origin_ns:value('origin'), min_counts:value('min'),
       background:value('bg'), start:value('start'), stop:value('stop'),
     };
     modified=false; pending=true; synced(); alert();
-    by('info').textContent = '正在投影原始衰减曲线…';
+    by('info').textContent = equivalent?'正在计算单指数等效坐标…':'正在投影原始衰减曲线…';
     try {
       const packet = await post('phasor',{epoch:sourceEpoch,params});
       if (!root.isConnected || modified) return;
       data = decode(packet);
       const c = data.config;
-      by('count').textContent = `Ch ${channel}　${countFmt(data.valid)} / ${countFmt(data.n)} px`;
-      by('info').textContent = `${c.period_source==='record'?'记录跨度':'手动周期'} ${num(c.period_ns)} ns · ${num(c.frequency_mhz)} MHz · ${c.origin_ns===peak ? '峰值对齐' : 't₀='+num(c.origin_ns)+' ns'}`;
-      if (!data.valid) alert('没有达到要求的像素。请核对积分范围、背景与净光子下限。');
+      by('count').textContent = (equivalent?'等效投影':`Ch ${channel}`)+`　${countFmt(data.valid)} / ${countFmt(data.n)} px`;
+      by('info').textContent = equivalent
+        ? `T ${num(c.period_ns)} ns · f ${num(c.repetition_mhz)} MHz · h × f = ${num(c.frequency_mhz)} MHz · 非实测相量`
+        : `${c.period_source==='record'?'记录跨度':'手动周期'} ${num(c.period_ns)} ns · ${num(c.frequency_mhz)} MHz · ${c.origin_ns===peak ? '峰值对齐' : 't₀='+num(c.origin_ns)+' ns'}`;
+      if (!data.valid) alert(equivalent?'没有正的有限寿命值，请核对源图及单位。':'没有达到要求的像素。请核对积分范围、背景与净光子下限。');
       by('suggest').disabled = !data.valid;
       by('stage').hidden = false;
       selected = 0; marker = -1; drag = null; zoom = false;
@@ -616,7 +672,7 @@ export function openPhasor({modal, post, workspace}) {
       by('r').value = '0.04';
       by('cursor').textContent = '左图点击选圆心，按住拖动调半径；点击右图反查像素。';
       by('window').innerHTML = imagePanel(data, topBoxes[0], mapImage(data,null,'raw'),
-                                         label(694,25,'Window counts',16,ink,'start',650),'ph-raw');
+                                         label(694,25,equivalent?'Lifetime (ns)':'Window counts',16,ink,'start',650),'ph-raw');
       redrawPlot(); markPixel(-1); syncGateInputs(); updateGates();
     } catch (ex) {
       modified = true; alert(ex.message); by('info').textContent = '请检查相量参数';
@@ -625,5 +681,6 @@ export function openPhasor({modal, post, workspace}) {
     }
   }
   by('settings').onsubmit = event => { event.preventDefault(); project(); };
-  project();
+  if (!equivalent) project();
+  else synced();
 }

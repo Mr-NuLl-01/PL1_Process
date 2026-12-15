@@ -58,14 +58,20 @@ def arguments():
     run.add_argument("-o", "--output", type=Path, required=True, help="输出到空目录或新目录")
     run.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
     run.add_argument("--components", type=int, choices=(1, 2, 3), default=1)
-    run.add_argument("--start", type=int, help="原生起始道，从 0 开始；默认选全局峰后一个合并宽度")
+    gate = run.add_mutually_exclusive_group()
+    gate.add_argument("--start", type=int, help="手动共享起始道，从 0 开始，覆盖逐点寻峰")
+    gate.add_argument("--gate", choices=("local-after", "local-peak", "shared"),
+                      help="逐点峰后一组（默认）、逐点峰道或全通道共用全图峰后一组")
     run.add_argument("--stop", type=int, help="原生结束道，不含该道")
     resolution = run.add_mutually_exclusive_group()
     resolution.add_argument("--rebin", type=int, help="时间合并宽度，默认近 256 道")
     resolution.add_argument("--res", type=int, help="时间分辨率，须为原生总道数的因数")
     run.add_argument("--min-counts", type=float, default=50, help="窗口最低光子数")
     run.add_argument("--radius", type=int, default=0, help="求和半径 0–4 像素，0 为独立像素")
-    run.add_argument("--background", type=float, help="固定背景，counts/原生道（默认拟合）")
+    bg = run.add_mutually_exclusive_group()
+    bg.add_argument("--background", type=float, help="已知背景，counts/像素/原生道；默认用实测数据联合拟合")
+    bg.add_argument("--background-window", type=int, nargs=2, metavar=("START", "STOP"),
+                    help="额外无信号参考暗窗，原生 [START, STOP)，至少 8 道，与拟合窗口不重叠")
     run.add_argument("--tau-min-ns", type=float, help="最短寿命 ns")
     run.add_argument("--tau-max-ns", type=float, help="最长寿命 ns")
     run.add_argument("--max-iter", type=int, default=80)
@@ -174,13 +180,17 @@ def _run(args):
     for key in params:
         if getattr(args, key, None) is not None:
             params[key] = getattr(args, key)
+    if args.background_window is not None:
+        params["background_start"], params["background_stop"] = args.background_window
     if args.res is not None:
         if args.res < 1 or work.n % args.res:
             raise ValueError("Res 应为原始 ADC 道数的正因数")
         params["rebin"] = work.n // args.res
     if args.start is None:
-        start = work.peak + params["rebin"]
-        params["start"] = start if start < params["stop"] - 8 * params["rebin"] else (dataset.metadata.get('active_bins') or [0])[0]
+        params["gate_mode"] = (args.gate or "local-after").replace("-", "_")
+        offset = 0 if params["gate_mode"] == "local_peak" else params["rebin"]
+        params["start"] = (min(work.peak+offset, work.active[1]-1)
+                           if work.peak >= 0 else work.active[1]-1)
     settings = make_settings(dataset, params)
     trace = None
 
@@ -204,6 +214,7 @@ def _run(args):
     valid = int(result.result.maps["valid"].sum())
     _print({"output": str(args.output), "backend": result.result.backend,
             "note": result.result.note, "valid_pixels": valid,
+            "background_mode": settings.fit.background_mode, "gate_mode": settings.gate_mode,
             "total_pixels": work.height * work.width, "time_s": result.seconds,
             "reference": comparison})
     return 0 if valid else 3

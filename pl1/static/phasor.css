@@ -39,3 +39,8 @@ dialog#dialog.wide:has(#ph-studio) { width:min(1200px,95vw); max-height:94vh; }
   #ph-studio .ph-fields {grid-template-columns:repeat(4,minmax(0,1fr))}
   #ph-studio .ph-bar {flex-wrap:wrap}
 }
+#ph-studio .ph-actions {flex-wrap:wrap}
+#ph-studio .ph-resolution #ph-scope {width:136px}
+#ph-studio .ph-reading {min-width:280px;flex:1 1 300px}
+#ph-studio .ph-fields.ph-equivalent {grid-template-columns:minmax(150px,1fr) max-content minmax(150px,1fr) minmax(72px,.6fr) max-content}
+#ph-studio .ph-equivalent span {align-self:end;height:32px;line-height:32px;color:var(--muted)}

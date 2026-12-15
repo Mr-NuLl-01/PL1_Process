@@ -106,7 +106,7 @@ def read_plane(path: Path | str, kind: str = "generic") -> TiffPlane:
         set_parameters={}, active_bins=None, bounds_um=None,
         pixel_size_um=calibration.get("pixel_size_um"), bit_depth=int(bits),
         sample_format={1: "unsigned", 2: "signed", 3: "float"}[sample],
-        unit=unit, normalized_from_source=calibration.get("normalized", False),
+        unit=unit, source_unit=calibration.get("unit", ""), normalized_from_source=calibration.get("normalized", False),
         warnings=[],
     )
     return TiffPlane(arr, meta, kind)
@@ -125,12 +125,25 @@ class TiffAnalysis:
         self.height, self.width = plane.values.shape
         self.native = {KINDS[plane.kind][0]: plane.values}
 
+    @property
+    def phasor_block(self):
+        """Only an explicitly identified, unscaled lifetime has meaning here."""
+        if self.plane.kind != "lifetime":
+            return "此图不是已确认的寿命图。请用「寿命 · Lifetime (ns)」打开寿命数值 TIFF。"
+        if self.plane.metadata["normalized_from_source"]:
+            return "这幅 TIFF 已归一化。请改用未归一化、单位为 ns 的寿命图。"
+        source_unit = self.plane.metadata.get("source_unit", "")
+        if source_unit and source_unit.strip().lower() != "ns":
+            return "TIFF 内的原始单位不是 ns，请先确认并换算寿命后再打开。"
+        return ""
+
     def describe(self):
         from .analysis import metric
 
         key = next(iter(self.native))
         return dict(
             source_kind="tiff", has_trace=False, tiff_kind=self.plane.kind,
+            phasor_block=self.phasor_block,
             channel=0, channels=self.channels, height=self.height, width=self.width,
             n=0, dt=None, peak=None, total=None, meta=self.plane.metadata,
             defaults={}, resolutions=[], native=[{**metric(key), "units": self.plane.metadata["unit"]}],
