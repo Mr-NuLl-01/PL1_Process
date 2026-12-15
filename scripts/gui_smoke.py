@@ -371,8 +371,9 @@ def exercise_v2(page, temp, screens):
                 rec = json.loads(root.find("{*}metadata").text)
                 assert all(rec["gates"]) and rec["scope"]==scope
                 assert rec["config"]["measured"] is False and "channel" not in rec
-                assert "not measured" in asset.read_text() and "counts" not in asset.read_text()
-                assert ("Lifetime (ns)" in asset.read_text())==(scope=="full")
+                svg_text = asset.read_text(encoding="utf-8")
+                assert "not measured" in svg_text and "counts" not in svg_text
+                assert ("Lifetime (ns)" in svg_text) == (scope == "full")
     page.fill("#ph-period","25")
     assert page.input_value("#ph-frequency")=="" and page.is_disabled("#ph-csv")
     page.fill("#ph-h","2")
@@ -564,6 +565,11 @@ def run(options):
 
 
 if __name__ == "__main__":
+    # UI diagnostics can contain CJK characters and scientific symbols. Keep
+    # them readable in redirected Windows CI logs regardless of its code page.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", help="Path to an installed Chrome/Edge/Chromium")
     parser.add_argument("--executable", type=Path, help="Test this PL1 binary instead of Python sources")
