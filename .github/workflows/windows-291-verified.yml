@@ -1,0 +1,102 @@
+name: PL1 2.9.1 verified Windows portable
+on:
+  push:
+    branches: [dot/pl1-2.9.1]
+    paths: ['.github/workflows/windows-291-verified.yml', 'pl1/**', 'pl1_bin2/**', 'tests/test_*', 'scripts/build_windows.py', 'scripts/gui_smoke_291.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    if: github.repository == 'Mr-NuLl-01/PL1_Process' && github.ref == 'refs/heads/dot/pl1-2.9.1'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Detect repository object format
+        id: object-format
+        shell: pwsh
+        run: |
+          $format = if ($env:GITHUB_SHA -match '^[0-9a-f]{64}$') { 'sha256' } else { 'sha1' }
+          "format=$format" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        if: steps.object-format.outputs.format == 'sha1'
+        with:
+          persist-credentials: false
+      - name: Ensure exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path 'pyproject.toml')) {
+            $zip = Join-Path $env:RUNNER_TEMP 'source-291.zip'
+            $stage = Join-Path $env:RUNNER_TEMP 'source-291'
+            Invoke-WebRequest -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/zipball/$env:GITHUB_SHA" -OutFile $zip -MaximumRedirection 6
+            Expand-Archive -LiteralPath $zip -DestinationPath $stage
+            $roots = @(Get-ChildItem -LiteralPath $stage -Directory)
+            if ($roots.Count -ne 1 -or -not $roots[0].Name.EndsWith($env:GITHUB_SHA.Substring(0,7))) { throw 'Source SHA mismatch' }
+            Get-ChildItem -LiteralPath $roots[0].FullName -Force | Copy-Item -Destination $env:GITHUB_WORKSPACE -Recurse
+          }
+          if ((Get-Content pl1/__init__.py -Raw) -notmatch '__version__ = "2.9.1"') { throw 'Not 2.9.1' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r requirements-dev.txt playwright
+      - name: Test the current retention and opt-in contracts
+        run: python -m pytest -q tests/test_keep_returns.py tests/test_bin2_opt_in_291.py tests/test_integration.py::test_command_line_from_clean_folder
+      - name: Build and execute the Windows portable program
+        run: python scripts/build_windows.py
+      - name: Browser acceptance and frozen calibration availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist/PL1_Process/PL1_Process.exe').Path
+          if ((& $exe --version) -ne '2.9.1') { throw 'Wrong executable version' }
+          & $exe bin2-calibration --check-runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Optional calibration runtime missing' }
+          $edge = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+            Where-Object { $_ } | ForEach-Object { Join-Path $_ 'Microsoft/Edge/Application/msedge.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($edge) { python scripts/gui_smoke_291.py --executable "$exe" --browser "$edge" }
+          else {
+            python -m playwright install chromium
+            if ($LASTEXITCODE -ne 0) { throw 'Chromium installation failed' }
+            python scripts/gui_smoke_291.py --executable "$exe"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Windows browser acceptance failed' }
+      - name: Audit archive inputs and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = 'dist/PL1_Process_2.9.1_Windows_x64.zip'
+          Move-Item 'dist/PL1_Process_Windows_x64.zip' $archive
+          python -m zipfile -t $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid archive' }
+          python -c "import zipfile; z=zipfile.ZipFile(r'$archive'); n=z.namelist(); assert not any(p.lower().endswith(('fiber_pair.json','profile.json','.iss-tdflim','.set')) and '/examples/' not in p for p in n); assert not any(p.rsplit('/',1)[-1].lower().startswith(('iss.','issvista')) and p.lower().endswith('.dll') for p in n); assert 'PL1_Process/PL1_Bin2_Calibration.cmd' in n"
+          if ($LASTEXITCODE -ne 0) { throw 'Private input or vendor library audit failed' }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  PL1_Process_2.9.1_Windows_x64.zip" | Set-Content -Encoding ascii 'dist/SHA256SUMS.txt'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PL1-2.9.1-Windows-x64-verified
+          path: |
+            dist/PL1_Process_2.9.1_Windows_x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+  publish:
+    if: github.repository == 'Mr-NuLl-01/PL1_Process' && github.ref == 'refs/heads/dot/pl1-2.9.1'
+    needs: portable
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PL1-2.9.1-Windows-x64-verified
+      - name: Publish tested release without replacing existing artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create v2.9.1 PL1_Process_2.9.1_Windows_x64.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PL1 Process 2.9.1" \
+            --notes "保留实测与拟合返回值，诊断不删值；数值导出默认原量纲。Bin 2 光纤校准为独立可选项，不替换默认寿命图。Windows x64 CPU；不含实测数据、私人校准配置或原厂 DLL。"
