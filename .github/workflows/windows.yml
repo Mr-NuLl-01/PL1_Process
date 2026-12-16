@@ -54,6 +54,7 @@ jobs:
       - name: Run source tests
         run: |
           python -m pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pl1 --help
           python -m pl1 examples -o "${{ runner.temp }}/pl1-source-examples"
           python -m pl1 inspect "${{ runner.temp }}/pl1-source-examples/Helix_mono.iss-tdflim"

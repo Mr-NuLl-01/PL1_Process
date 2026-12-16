@@ -9,6 +9,9 @@ permissions:
 jobs:
   portable:
     if: github.repository == 'Mr-NuLl-01/PL1_Process' && github.ref == 'refs/heads/dot/pl1-2.9.1'
+    concurrency:
+      group: pl1-291-verified-branch
+      cancel-in-progress: true
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -41,6 +44,13 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - run: python -m pip install -r requirements-dev.txt playwright
+      - name: Check every frontend module parses
+        shell: pwsh
+        run: |
+          Get-ChildItem pl1/static/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Syntax error: $($_.Name)" }
+          }
       - name: Test the current retention and opt-in contracts
         run: python -m pytest -q tests/test_keep_returns.py tests/test_bin2_opt_in_291.py tests/test_integration.py::test_command_line_from_clean_folder
       - name: Build and execute the Windows portable program

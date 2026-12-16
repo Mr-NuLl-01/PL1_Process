@@ -204,7 +204,7 @@ function overlay(packet,log){
       const v=values[j];
       if(!Number.isFinite(v)||!Number.isFinite(time[j])||(!delta&&log&&v<=0)){move=true;continue;}
       const y=delta?zero-v/(extent||1)*36:yf(v);
-      d+=(move?'M':'L')+xf(time[j)+' '+y;
+      d+=(move?'M':'L')+xf(time[j])+' '+y;
       move=false;
     }
     return `<path d="${d}" stroke="${color}" stroke-width="2" stroke-dasharray="${dash||'none'}" fill="none"/>`;

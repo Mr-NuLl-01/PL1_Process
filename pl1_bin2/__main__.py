@@ -36,6 +36,24 @@ def dispatch(args):
             import scipy
             from . import calibrate
             print("Bin 2 runtime ready: SciPy "+scipy.__version__);return 0
+        if args==["--self-test"]:
+            import numpy as np
+            from .bin2_recovery import clipped_bin
+            from .cal_profile import masks,FNS,validate
+            from .independent_cal import train_paired,paired_apply
+            tr,te,_,d=masks()
+            rng=np.random.default_rng(291)
+            x={"old_adc0_ns":2+rng.random(tr.shape)*4,**{k:rng.normal(size=tr.shape) for k in FNS}}
+            truth=0.25+0.88*x["old_adc0_ns"]+0.08*x["short_ratio"]
+            profile=train_paired(x,np.where(tr,truth,np.nan),target="historical_3m_TIFF_label")
+            validate(profile,mode="paired")
+            result=paired_apply(x,{"valid":np.ones(tr.shape,bool)},profile,"residual_shape")
+            keep=te&np.isfinite(result["value"])
+            sums,n=clipped_bin(np.ones((6,6,16),dtype=np.uint16),2)
+            if n[0,0]!=9 or sums[2,2,0]!=25 or int(keep.sum())<360 or np.median(abs(truth[keep]-result["value"][keep]))>.05:
+                raise ValueError("Synthetic Bin 2 acceptance failed")
+            print("Synthetic Bin 2 train/apply and 5x5 clipping: PASS")
+            return 0
         if args==["--wizard"]:
             args=wizard()
             if not args:return 0

@@ -128,7 +128,7 @@ def freeze(temp, folder, *, build_only=False):
 
 
 def smoke_bundle(binary, temp):
-    for parts in (["--help"], ["bin2-calibration", "--check-runtime"], ["doctor"], ["examples", "-o", str(temp / "generated")],
+    for parts in (["--help"], ["bin2-calibration", "--check-runtime"], ["bin2-calibration", "--self-test"], ["doctor"], ["examples", "-o", str(temp / "generated")],
                   ["inspect", str(temp / "generated" / "Helix_mono.iss-tdflim")],
                   ["run", str(temp / "generated" / "Helix_mono.iss-tdflim"),
                    "--backend", "cpu", "--point", "48", "36", "-o", str(temp / "analysis")],
