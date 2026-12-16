@@ -252,19 +252,20 @@ def exercise_v2(page, temp, screens):
 
     # A click on a fitted layer obtains the immutable map snapshot, even
     # while a changed live threshold marks the old color layer as stale.
+    assert page.input_value("#min-counts")=="0"
     page.fill("#min-counts","100000")
     page.locator("#min-counts").press("Tab")
     page.wait_for_function("() => document.querySelector('#run-note').textContent.includes('新参数')")
     with page.expect_response("**/api/point") as old:
         page.click("#map1",position={"x":275,"y":150})
     trace = old.value.json()
-    assert trace["source"]=="map" and trace["settings"]["min_counts"]==50
+    assert trace["source"]=="map" and trace["settings"]["min_counts"]==0
     page.wait_for_function("() => document.querySelector('#trace-desc').textContent.includes('整图原结果')")
     zipped=download(page,temp,"trace_bundle",1)
     with zipfile.ZipFile(zipped) as z:
         assert json.loads(z.read("trace.json"))["source"]=="map"
         assert set(z.namelist())=={"parameters.csv","trace.csv","trace.json","SHA256SUMS.txt"}
-    page.fill("#min-counts","50")
+    page.fill("#min-counts","0")
     page.locator("#min-counts").press("Tab")
     page.wait_for_function("() => !document.querySelector('#run-note').textContent.includes('新参数')")
 
@@ -512,10 +513,21 @@ def exercise_v21(page, temp, screens):
         page.click("#choose")
     choice.value.set_files([raw,raw.with_suffix(".set")])
     wait_run(page, "/192")
-    legacy_setup(page)
+    # The common desktop gate starts at the pooled maximum. Following an
+    # individual pixel is opt-in; the supported peak is a separate choice.
+    pooled = int(counts.sum(axis=(0,1,2)).argmax())
+    assert pooled == 140 and page.input_value("#gate-mode") == "manual"
+    assert np.isclose(float(page.input_value("#start")), pooled*.1)
+    assert np.isclose(float(page.input_value("#stop")), 102.4)
+    trace = legacy_setup(page)
+    q = trace["gate_check"]
+    peak = int(counts[0,6,8].argmax())
+    assert q["raw_peaks"] == [155,164] and q["global_peak"] == pooled
+    assert q["measured_max"] == q["local_peak"] == trace["values"]["peak_bin"] == peak
+    assert q["pulse_peak"] == 142 and trace["settings"]["start"] == peak+4
     page.click("#gate-policy")
     assert page.input_value("#gate-mode")=="local_after"
-    assert page.input_value("#rebin")=="4" and page.input_value("#start")=="146"
+    assert page.input_value("#rebin")=="4" and int(page.input_value("#start"))==peak+4
     assert "159" in page.inner_text("#trace-desc")
     page.click('#yscale [data-value="linear"]')
     def shot(stem, width=1500, height=950):
@@ -536,13 +548,13 @@ def exercise_v21(page, temp, screens):
         with page.expect_response("**/api/point") as reply:
             page.click("#peak")
         trace = reply.value.json()
-        assert trace["settings"]["start"]==142+int(rebin)
+        assert trace["settings"]["start"]==peak+int(rebin)
         assert trace["values"]["valid"] and .08<trace["values"]["background"]<.18
         assert trace["background_check"]["zero_bins"]>700
         page.wait_for_function("()=>document.querySelector('#trace-density').textContent.includes('均值')")
         shot(name,*size)
     assert trace["raw"]==counts[0,6,8].tolist()
-    assert trace["settings"]["start"]==143
+    assert trace["settings"]["start"]==peak+1
     # Test the display transformation itself inside the real frontend bundle.
     # Reconstruct every aggregate from the unmodified binned data.
     status = page.evaluate("""async t=>{
@@ -581,22 +593,32 @@ def exercise_v21(page, temp, screens):
     assert "原生计数" in page.inner_text("#trace-probe")
     shot("14-native-log",1280,720)
     page.click("#trace-center")
+    assert "[123, 187)" in page.inner_text("#trace-window")
+    page.select_option("#trace-mark","pulse_peak")
     assert "[110, 174)" in page.inner_text("#trace-window")
+    page.select_option("#trace-mark","local_peak")
+    assert "[123, 187)" in page.inner_text("#trace-window")
     page.click("#d-close")
     with download(page,temp,"trace").open(encoding="utf-8-sig") as f:
         lines=list(csv.DictReader(f))
     assert len(lines)==1024
     assert [float(line["raw_counts"]) for line in lines]==trace["raw"]
     with page.expect_response("**/api/point") as resp:
+        page.select_option("#gate-mode","pulse")
+    assert resp.value.json()["settings"]["start"]==q["pulse_peak"]
+    with page.expect_response("**/api/point") as resp:
         page.select_option("#gate-mode","local_peak")
-    assert resp.value.json()["settings"]["start"]==142
+    assert resp.value.json()["settings"]["start"]==peak
     with page.expect_response("**/api/point") as resp:
         page.select_option("#gate-mode","shared")
-    assert resp.value.json()["gate_check"]["before_peak"]
+    shared = resp.value.json()
+    assert shared["gate_check"]["before_peak"] and shared["settings"]["start"] == pooled+1
     with page.expect_response("**/api/point") as resp:
         page.fill("#start","151")
         page.locator("#start").press("Tab")
     assert resp.value.json()["settings"]["gate_mode"]=="manual"
+    if not page.is_visible("#bg-mode"):
+        page.click("#background-options > summary")
     page.select_option("#bg-mode","reference")
     with page.expect_response("**/api/point") as resp:
         page.click("#bg-tail")

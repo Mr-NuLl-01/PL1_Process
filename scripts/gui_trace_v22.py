@@ -191,6 +191,8 @@ def exercise(page, tmp, screens):
     assert len(requests)==before
 
     # Very small but nonzero B is on the log axis, not in its zero strip.
+    if not page.is_visible("#bg-mode"):
+        page.click("#background-options > summary")
     page.select_option("#bg-mode","fixed")
     tiny = point(lambda:field("#background",.00003))
     g = chart(page,tiny)
