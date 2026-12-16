@@ -1,4 +1,4 @@
-import {paletteLut,gradient,isCategory,markableMap} from './plots.js';
+import {paletteLut,gradient,isCategory,markableMap,lastIterationOf} from './plots.js';
 const $=id=>document.getElementById('pub-'+id);
 const val=id=>$(id).valueAsNumber;
 const split=txt=>txt.trim().split(/[\s,，]+/).map(s=>s.replace(/^#/,'').toLowerCase());
@@ -92,7 +92,12 @@ export function openPaper(ctx){
         (raw.comparable?'科研图按原生道显示，原始组计数与原厂残差另列。':'无法确认原生道换算，保留原厂返回。')+
         (raw.reason||''));
     }
-    if(c) {
+    const v=current&&trace?.values;
+    if(v?.valid&&!raw&&(v.status||v.evaluation_only||lastIterationOf(trace))) {
+      const state=lastIterationOf(trace)?'未收敛·末次迭代':v.evaluation_only?'全固定评估':v.converged?'已收敛':'未收敛';
+      notes.push([`当前点 · 有返回值 · status ${v.status} · ${state}`,
+        ...(c?.reasons||[]).filter(r=>r!==state)].join('。')+'。');
+    } else if(c&&!v?.valid) {
       const state=c.last_iteration?'未收敛·末次迭代':c.evaluation_only?'全固定评估':c.converged?'已收敛':'未收敛';
       notes.push([`当前点 · ${c.available?'异常候选，非有效解':'无可用候选'} · status ${c.status} · ${state}`,
         ...c.reasons.filter(r=>r!==state),...(c.available?['仅供诊断，不提供标准误']:[])].join('。')+'。');
@@ -120,8 +125,9 @@ export function openPaper(ctx){
       }
       const p=ws.fit;
       const note=p&&p.metrics.includes(map.key.replace(/^delta__/,''))?
-        `${p.settings.engine==='iss'?'ISS':'PL1'} · 全图有效 ${p.valid} · 候选 ${p.candidate_count}（未收敛·末次迭代 ${p.last_iteration_count}）· 无解 ${p.unavailable_count} · ${p.include_candidates?'纳入':'排除'}异常候选。`:'';
-      const marking=app.markPoor&&markableMap(map,ws)?'图片按工作台颜色标出拟合不良点，统计与数值表沿用当前筛选。':'';
+        `${p.settings.engine==='iss'?'ISS':'PL1'} · 全图有返回值 ${p.valid} · 未收敛·末次迭代 ${p.last_iteration_count} · 无解 ${p.unavailable_count}`+
+        (p.candidate_count?` · 旧版候选 ${p.candidate_count}。`:'。'):'';
+      const marking=app.markPoor&&markableMap(map,ws)?'图片按工作台颜色标出拟合不良点，统计与数值表保留原值。':'';
       $('stats').textContent=note+marking+(n?`区域有限值 ${n}/${(z-x+1)*(w-y+1)} · 均值 ${num(mean,6)} · 总体标准差 ${num(Math.sqrt(m2/n))} · 范围 ${num(lo)}–${num(hi)} ${map.normalized?'归一化':map.units}`:'区域无有限值');
     }catch(e){$('stats').textContent=e.message;}
     $('region').disabled=!!map.normalized;

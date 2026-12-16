@@ -295,7 +295,7 @@ function fitInfo(f){
       <tbody>${Array.from({length:v.used_components},(_,j)=>j+1).map(i=>`<tr><td>${i}</td>
       <td>${fmt(v['tau_'+i],6)}</td><td>${fmt(v['tau_se_'+i])}</td><td>${fmt(v['amp_'+i],6)}</td>
       <td>${per(v['fraction_'+i])}</td></tr>`).join('')}</tbody></table>
-    <div class="hint">末道模型 ${fmt(f.background_check.end_expected)}，其中剩余信号 ${fmt(f.background_check.end_signal)} counts。${g.before_peak?'手动起点早于受支持的峰，请检查上升沿。':''}</div>
+    <div class="hint">末道模型 ${fmt(f.background_check.end_expected)}，其中剩余信号 ${fmt(f.background_check.end_signal)} counts。${g.before_peak?'起点早于 T₂ 前的实测最高道，请检查上升沿。':''}</div>
     ${delta?`<div class="hint">原 Fitted 对照区 ${bounds(...delta.span)}：最大绝对差 ${fmt(delta.max_abs,6)}，RMSE ${fmt(delta.rmse,6)}。仅比较两条曲线原值，不代表拟合优度。</div>`:''}
     ${f.comparison?`<details class="txt-aux"><summary>导出轴对照 · 仅供复核</summary>
       <div class="hint">首行外推、按端点标记的强度加权寿命 ${fmt(f.comparison.tau_export_int,7)} ns。快慢分量振幅比因外推改变 ${fmt(f.comparison.span_decades,4)} 个数量级，对短寿命尤其敏感，不是另一项实测值。</div>

@@ -90,8 +90,9 @@ function pairedLayers(layers, workspace, diagnostics) {
     const estimates=config.axes.some(a=>a.candidate_estimate);
     for (let i=0;i<n;i++) {
       good+=accepted[i]; rejected+=available[i]; lastTotal+=last[i];
-      if (estimates && available[i] && Number.isFinite(g[i]) && Number.isFinite(s[i])) {
-        candidatePairs++;
+      if (Number.isFinite(g[i]) && Number.isFinite(s[i])) {
+        // Finite native returns (including status 6) need no legacy candidate flag.
+        if (estimates && available[i]) candidatePairs++;
         lastPairs+=last[i];
       }
     }
@@ -537,8 +538,9 @@ function saveImage(svg, data, channel, series, png, scope, gates, view, grid, fo
   const support = c.active_bins ? `SET [${c.active_bins})`
     : c.occupied_span ? `observed [${c.occupied_span})${c.background_warning?' · CHECK ZERO EDGES':''}` : '';
   const policy=c.candidate_policy;
-  const screening=policy ? ` · Rejected fits ${policy.include_candidates?'included':'excluded'} · ${policy.candidate_pairs} candidate pairs` +
-    (policy.last_iteration_pairs?` (${policy.last_iteration_pairs} unconverged final iterates)`:'') : '';
+  const screening=policy ?
+    (policy.candidate_pairs?` · ${policy.candidate_pairs} legacy candidate pairs`:'')+
+    (policy.last_iteration_pairs?` · ${policy.last_iteration_pairs} pairs flagged as final iterates`:'') : '';
   const lines=data.correlation ? [
     `${c.synthetic?'Synthetic  ·  ':''}Ch ${channel} / Series ${series} / Frame ${frame?.number??1}  ·  ${data.valid} finite pairs / ${data.n} pixels`,
     `X = ${c.axes[0].key}   Y = ${c.axes[1].key}  ·  ${grid.scatter?'scatter':'log density'}${screening}`,
@@ -1086,7 +1088,7 @@ function openStudio({modal, post, workspace, openRaw, isStale=()=>false},corr) {
       ? coordinates(data.g[i],data.s[i])+(hits.length ? '　'+hits.join('+') : '')
       : corr ? '缺少有效配对值' : equivalent ? '非正或无效寿命，未投影' : '低于阈值或无净计数';
     const q=data.screening;
-    const source=q ? (q.accepted[i]?'拟合有效':q.last[i]?'异常候选 · 未收敛·末次迭代':q.available[i]?'异常候选 · 未通过筛查':'无解')+' · status '+q.status[i] :
+    const source=q ? (q.last[i]?'未收敛·末次迭代':q.accepted[i]?'拟合有返回值':q.available[i]?'旧版候选':'无拟合值')+' · status '+q.status[i] :
         corr?'':equivalent ? (Number.isFinite(data.native[i]) ? 'τ '+num(data.native[i])+' ns' : 'τ —')
                             : countFmt(data.native[i])+' counts';
     by('cursor').textContent = `X ${i%data.width}　Y ${Math.floor(i/data.width)}　${source}　${value}`;
@@ -1234,7 +1236,8 @@ function openStudio({modal, post, workspace, openRaw, isStale=()=>false},corr) {
         by('count').textContent=`有限配对 ${countFmt(data.valid)} / ${countFmt(data.n)} px`;
         by('info').textContent=`Ch ${channel} · 帧 ${frame?.number??1} · 缺失 ${countFmt(data.n-data.valid)} px`;
         const p=data.config.candidate_policy;
-        if (p) by('stat').textContent=`全图有效 ${p.valid} · 候选 ${p.candidate_count} · 无解 ${p.unavailable_count} · ${p.include_candidates?'纳入':'排除'}候选，${p.candidate_pairs} 对含候选估计（未收敛·末次迭代 ${p.last_iteration_pairs}）`;
+        if (p) by('stat').textContent=`全图有返回值 ${p.valid} · 无解 ${p.unavailable_count} · 有限配对中，未收敛·末次迭代 ${p.last_iteration_pairs} 对` +
+          (p.candidate_count?` · 旧版候选 ${p.candidate_count}（${p.candidate_pairs} 对含候选估计）`:'');
         if(!data.valid) alert('两层没有共同的有限值，未生成配对点。请检查选阶及拟合状态。');
         modified=false;
         showPlot();

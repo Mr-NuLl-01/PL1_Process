@@ -281,6 +281,13 @@ export function candidateOf(trace){
   const v=trace?.values,c=trace?.candidate;
   return v&&!v.valid&&c?.available&&[4,5].includes(v.status)?c:null;
 }
+// Same return semantics as results.trace_state; a native final iterate
+// can have status 4, 5 or 6 without a separate candidate record.
+export function lastIterationOf(trace){
+  const v=trace?.values;
+  if(!v?.valid)return !!candidateOf(trace)?.last_iteration;
+  return trace.settings?.engine!=='iss' && v.converged===false && !v.evaluation_only;
+}
 export const hasModel=trace=>!!(trace?.model?.some(v=>v!==null&&Number.isFinite(v)) || candidateOf(trace));
 
 // Anchor observations at ADC zero, independent of gate, dark interval and

@@ -1,6 +1,6 @@
 // The editor holds user-specified starts. Fitted values are separate and
 // only become starts when explicitly copied (or fixed) by the user.
-import {candidateOf,hasModel} from './plots.js';
+import {candidateOf,hasModel,lastIterationOf} from './plots.js';
 const $=id=>document.getElementById(id);
 const keys=['tau','amp'];
 export function candidateSummary(t){
@@ -99,7 +99,7 @@ export function parameterEditor({app,num,changed,say,redraw}){
     if(!app.ws?.has_trace)return;
     const map=t?.source==='map';
     if(t&&map!==replay)load(map?t.settings:app.cfg,map);
-    const v=t?.values,c=candidateOf(t);
+    const v=t?.values,diagnosis=t?.candidate,c=candidateOf(t);
     const cfg=map?t.settings:app.cfg,iss=cfg.engine==='iss';
     const fixed=[...(cfg.tau_fix||[]),...(cfg.amp_fix||[])].filter(Boolean).length;
     const supplied=keys.some(p=>cfg[p+'_init']?.some(x=>x!=null));
@@ -107,13 +107,13 @@ export function parameterEditor({app,num,changed,say,redraw}){
     toggle.title=iss?'ISS 支持初值，不能固定单个分量。':'展开或收起初值和固定参数。收起不改变已填写的设置。';
     toggle.classList.toggle('has-starts',supplied);
     $('result-engine').textContent=iss?'ISS Tail':'Native';
-    $('parameter-table').classList.toggle('has-candidate',!!c);
+    $('parameter-table').classList.toggle('has-candidate',!!diagnosis);
     const locked=replay||!!app.job||!!app.cfg.export_axis||app.cfg.model_choice==='bic';
     for(let i=1;i<=count();i++){
       const issue=$('issue-'+i);
-      issue.textContent=componentIssue(c,i)||'—';
-      issue.title=c?.component_reasons?.[i-1]?.join(' · ')||'';
-      const mask=c?.['component_flags_'+i]||0;
+      issue.textContent=componentIssue(diagnosis,i)||'—';
+      issue.title=diagnosis?.component_reasons?.[i-1]?.join(' · ')||'';
+      const mask=diagnosis?.['component_flags_'+i]||0;
       for(const p of keys){
         seed(p,i).disabled=locked;
         fix(p,i).disabled=locked||(iss&&!fix(p,i).checked);
@@ -121,7 +121,7 @@ export function parameterEditor({app,num,changed,say,redraw}){
       }
       for(const name of [...keys,'fraction','alpha']){
         const cell=$(name+'-result-'+i);
-        const value=hasModel(t)?v[name+'_'+i]:null;
+        const value=(v?.valid||hasModel(t))?v[name+'_'+i]:null;
         const warn=name==='tau'?mask&(1|2|32):name==='amp'?mask&(4|8):0;
         cell.classList.toggle('flagged',!!warn);
         cell.textContent=num(value,7);
@@ -136,7 +136,8 @@ export function parameterEditor({app,num,changed,say,redraw}){
     state.textContent=c?(map?'整图回放 · ':'即时 · ')+candidateSummary(t):
       (map?'整图回放 · ':app.cfg.model_choice==='bic'?'实验性选阶 · ':app.cfg.export_axis?'外推对照 · ':'')+
       (v?.evaluation_only?'固定模型评估 · ':'')+
-      (!t?'等待拟合':!v.valid?'未通过 · '+t.reason:`有效 · ${t.background_check.pixels} px · 窗首计数/道`);
+      (lastIterationOf(t)?'未收敛·末次迭代 · ':'')+
+      (!t?'等待拟合':!v.valid?'无返回值 · '+t.reason:`有返回值 · 状态 ${v.status} · ${t.background_check.pixels} px · 窗首计数/道`);
     state.title=state.textContent;
   }
   body.addEventListener('input',e=>{

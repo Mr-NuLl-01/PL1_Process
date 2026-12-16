@@ -72,7 +72,7 @@ def arguments():
     gate.add_argument("--start", type=int, help="手动共享起始道，从 0 开始，覆盖逐点寻峰")
     gate.add_argument("--gate", choices=("local-after", "local-aligned", "local-peak", "shared",
                                        "raw-peak", "group-peak", "near-reference", "pulse"),
-                      help="默认共用时间窗。可选逐点跟峰、全图支持峰或独立定位")
+                      help="默认共用时间窗。可选逐点跟峰、全图实测峰后或独立定位")
     run.add_argument("--peak-start", type=int, help="独立寻峰起点（原生道）")
     run.add_argument("--peak-stop", type=int, help="独立寻峰终点（不含）")
     run.add_argument("--peak-offset", type=int, help="独立模式中 T1 相对定位点偏移（原生道）")

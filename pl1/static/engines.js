@@ -1,6 +1,6 @@
 // The component directory is session state. It must never enter a fit
 // recipe, the display record or a comparison download.
-import {applyStyle,decodeMap,drawMap,mapPoint,num,int} from './plots.js';
+import {applyStyle,decodeMap,drawMap,mapPoint,num,int,lastIterationOf} from './plots.js';
 
 const $=id=>document.getElementById(id);
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -148,7 +148,7 @@ export function issDetails(t,esc){
 }
 function status(t){
   const v=t.values;
-  const solved=t.candidate?.last_iteration?'末次迭代':v.evaluation_only?'固定模型评估':
+  const solved=lastIterationOf(t)?'未收敛·末次迭代':v.evaluation_only?'固定模型评估':
     v.converged===true?'已收敛':v.converged===false?'未收敛':'';
   return [v.status,t.reason,solved].filter(x=>x!=null&&x!=='').join(' · ');
 }

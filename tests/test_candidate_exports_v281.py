@@ -181,3 +181,44 @@ def test_current_map_policy_and_unavailable_pixels(desktop,tmp_path,steps):
             stamp = " ".join(svg.getroot().itertext())
             assert "rejected candidates" not in stamp
             assert ("unconverged final iterates" in stamp) == (steps == 2)
+
+
+def test_final_iteration_is_not_a_legacy_filter_and_display_is_not_numeric_normalization(desktop,tmp_path):
+    data=launch(desktop,max_iter=2)
+    maps=desktop.run.result.maps
+    policy=desktop.run.policy()
+    last=maps["valid"] & ~maps["converged"]
+    assert maps["status"][0,1]==6 and last[0,1]
+    assert policy["candidate_count"]==0 and policy["last_iteration_count"]==int(last.sum())
+    np.testing.assert_array_equal(maps["last_iteration_mask"],last)
+    raw=maps["tau_int"].copy()
+    assert np.isnan(raw[0,0]) and np.isfinite(raw[0,1])
+    norm=(raw-np.nanmin(raw))/(np.nanmax(raw)-np.nanmin(raw))
+    for explicit in (False,True):
+        payload=dict(data,view={"normalized":not explicit})
+        if explicit:
+            payload["numeric_normalized"]=True
+        expected=norm if explicit else raw
+        csvfile=desktop.export(dict(payload,format="csv"),tmp_path)
+        tiffile=desktop.export(dict(payload,format="tif"),tmp_path)
+        assert csvfile.stem.endswith("_norm")==tiffile.stem.endswith("_norm")==explicit
+        np.testing.assert_allclose(np.loadtxt(csvfile,delimiter=","),expected,equal_nan=True)
+        with Image.open(tiffile) as im:
+            meta=json.loads(im.tag_v2[270])
+            assert meta["normalized"]==explicit and meta["candidate_policy"]==policy
+            np.testing.assert_allclose(np.asarray(im),expected,equal_nan=True,rtol=1.e-6)
+    with zipfile.ZipFile(desktop.export(dict(data,format="bundle",display={"tau_int":{"normalized":True}}),tmp_path)) as z:
+        meta=json.loads(z.read("analysis.json"))
+        assert meta["fit"]["candidate_policy"]==policy and meta["trace"]["last_iteration"]
+        np.testing.assert_allclose(np.loadtxt(io.BytesIO(z.read("tau_int.csv")),delimiter=","),raw,equal_nan=True)
+        np.testing.assert_array_equal(np.loadtxt(io.BytesIO(z.read("last_iteration_mask.csv")),delimiter=","),last)
+        with Image.open(io.BytesIO(z.read("last_iteration_mask.tif"))) as im:
+            np.testing.assert_array_equal(np.asarray(im),last)
+        point=csv_rows(z.read("trace.csv"))
+        assert len(point)==128 and {r["last_iteration"] for r in point}=={"True"}
+        assert {r["status"] for r in point}=={"6"}
+        assert [int(float(r["raw_counts"])) for r in point]==desktop.point(data)["raw"]
+    # The ROI table records final-iterate information separately from the old candidate flag.
+    region=csv_rows(desktop.export(dict(data,format="paper_roi"),tmp_path).read_bytes())
+    assert (region[1]["fit_status"],region[1]["last_iteration"],region[1]["candidate_available"])==("6","1","0")
+    np.testing.assert_array_equal(maps["tau_int"],raw)

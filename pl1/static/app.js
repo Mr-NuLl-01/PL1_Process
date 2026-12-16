@@ -1615,7 +1615,7 @@ function colors(slot) {
     <div class="row"><label>最小值<input type="number" step="any" id="vmin"></label><label>最大值<input type="number" step="any" id="vmax"></label></div>
     <div class="separator"></div>
     <label class="toggle"><input type="checkbox" id="normalize">整张数值表归一化到 0–1</label>
-    <p class="hint" style="margin-top:9px">${cat?'分类图保留离散整数编码，不做归一化。':'自动色标一般取 1%–99% 分位，只改变显示。归一化按全图有限值的极值计算，会同时改变直方图和当前图层的 CSV / TIFF。原始数据保持不变。'}</p>
+    <p class="hint" style="margin-top:9px">${cat?'分类图保留离散整数编码，不做归一化。':'自动色标一般取 1%–99% 分位，只改变显示。归一化按全图有限值的极值计算。跟随地图的直方图同步更新；数值 CSV / TIFF 默认保留原值，需要归一化时在导出窗口单独勾选。'}</p>
     <div class="d-action"><button class="text-btn" id="color-reset">恢复默认</button><button class="button primary" id="color-apply">应用色标</button></div>`);
   function mark() {
     for(const b of all('[data-cmap]'))b.classList.toggle('active',b.dataset.cmap===style.cmap);
@@ -1719,7 +1719,7 @@ function orderDetails(t){
   if(c.components<2)return '';
   const compare=c.model_choice==='bic', selected=v.used_components;
   const summary=compare?
-    `最高 ${c.components} 阶，${selected?'采用'+orderName(selected):'没有通过筛查的候选'}`
+    `最高 ${c.components} 阶，${selected?'采用'+orderName(selected):'没有可比较的有限 BIC'}`
     :`固定${orderName(c.components)} · ${v.valid?'未降阶':'不回退'}`;
   const tableRows=Array.from({length:c.components},(_,i)=>{
     const k=i+1, status=k===c.components?v.requested_status:v['status_'+k];
@@ -1728,7 +1728,7 @@ function orderDetails(t){
   return `<h3 id="order-summary">${summary}</h3>
     ${compare?`<table class="analytic" id="order-table"><thead><tr><th>候选</th><th>BIC</th><th>数值诊断</th><th>结果</th></tr></thead><tbody>${tableRows}</tbody></table>
     <p class="hint">在同一组观测上比较，BIC 较小者优先。未采用的分量留空，不补 0。
-    ${v.bic_gap==null?'没有第二个有效候选。':'前两名相差 '+num(v.bic_gap,4)+'；这不是置信度。'}</p>`:''}
+    ${v.bic_gap==null?'没有第二个可比较的有限 BIC。':'前两名相差 '+num(v.bic_gap,4)+'；这不是置信度。'}</p>`:''}
     ${v.max_relative_se>=.5?'<div class="note warn">最大相对标准误 '+num(100*v.max_relative_se,4)+'%。数值收敛不等于测到了多个独立寿命。</div>':''}
     ${t.source==='live'&&!app.point.roi&&!app.job&&c.loss!=='measured_wls'&&!c.export_axis?`<div class="trial-row">
        <button class="button" id="trial-choice">${compare?'按固定'+orderName(c.components)+'复算':'同窗比较 1–'+c.components+' 阶'}</button>
@@ -1802,8 +1802,8 @@ click('details',()=>{
     ${cfg.export_axis?'<div class="note warn">对照层向前外推到 ADC 零时刻，再按首末刻度做强度加权。它可能对微弱的短寿命极为敏感，不能代替门起点 τᵢ 或独立物理校正。</div>':''}
     ${cfg.loss==='measured_wls'?`<div class="note${t.background_check.low_groups?' warn':''}">实测加权拟合：共有 ${t.background_check.low_groups} 组少于 5 个光子。零计数保留，分母下限 1。稀疏计数建议用 Poisson 复核。</div>`:''}
     ${cfg.occupied_stop?'<div class="note">已试用跨通道的全零尾边作为当前拟合终点。该边界尚未通过 SET 证实。</div>':''}
-    ${t.gate_check.before_peak?'<div class="note warn">当前起点早于可辨识的局部峰，可能拟合到上升沿。请改用逐点峰后或手动调整 T₁。</div>':''}
-    <p class="hint">旧版逐点模式在 T₂ 前找有邻道支持的脉冲。独立寻峰按指定区间搜索，原生或分组最高点并列时取首个。孤立尖峰可能与主峰不同。T₁ 是拟合首道，模型不强制经过最高点。</p>
+    ${t.gate_check.before_peak?'<div class="note warn">当前起点早于 T₂ 前的实测最高道，请检查是否包含上升沿。</div>':''}
+    <p class="hint">逐点峰道、逐点峰后和按整组模式都以 T₂ 前首个实测最高道为准。独立寻峰按指定区间搜索；只有选择「邻道支持峰」才据此定位 T₁。T₁ 是拟合首道，模型不强制经过最高点。</p>
     ${cfg.components>1?'<div class="note">振幅以实际窗口首道为基准。即使各分量寿命不变，改变起点也会影响分量占比和加权寿命。跨像素比较时，请对照“实际拟合起点”图层，并用合适的共用门复核残差。</div>':''}
     <p class="hint">${t.source==='map'?'恢复自已完成的整图，采用该图当时的邻域与设置。':'使用当前设置重新拟合。'} 手填初值时保留分量行号。仅对有效解中的自由参数估计局部标准误。</p>
     <div class="note">采用指数尾拟合，不含仪器响应函数再卷积。引擎与停止原因请以此点记录为准。</div>
