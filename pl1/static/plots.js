@@ -281,7 +281,7 @@ export function candidateOf(trace){
   const v=trace?.values,c=trace?.candidate;
   return v&&!v.valid&&c?.available&&[4,5].includes(v.status)?c:null;
 }
-export const hasModel=trace=>!!(trace?.values.valid||candidateOf(trace));
+export const hasModel=trace=>!!(trace?.model?.some(v=>v!==null&&Number.isFinite(v)) || candidateOf(trace));
 
 // Anchor observations at ADC zero, independent of gate, dark interval and
 // viewport. Only the explicit fit-audit view follows the solver's groups.
@@ -289,7 +289,7 @@ export const hasModel=trace=>!!(trace?.values.valid||candidateOf(trace));
 export function traceDisplay(trace, active, width, view={}) {
   const cfg=trace.settings, n=trace.raw.length;
   const from=view.from??0, to=view.to??n;
-  const mode=view.mode||'auto', audit=mode==='fit';
+  const mode=trace.iss?.curve_available?'fit':view.mode||'auto', audit=mode==='fit';
   const unit=mode==='native'?1:audit?cfg.rebin:view.grid??cfg.rebin;
   const native=unit===1, rate=view.rate===true, density=(to-from)/unit;
   const dense=density>Math.min(220,Math.max(96,width/2));

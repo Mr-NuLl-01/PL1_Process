@@ -99,12 +99,12 @@ internal static class IssHost
         series.Irf = new double[times.Length];
         foreach (dynamic extra in parameters.ExtraComponents)
         {
-            extra.Value = 0.0;
+            extra.Value = 0.0f;
             extra.Constraint.IsFixed = true;
         }
         dynamic offset = parameters.ExtraComponents["Offset"];
         offset.Constraint.LowerLimit = 0.0;
-        offset.Value = background;
+        offset.Value = (float)background;
         offset.Constraint.IsFixed = !joint;
         int i = 0;
         foreach (dynamic component in parameters.TauComponents.Components)
@@ -114,8 +114,8 @@ internal static class IssHost
             component.Constraint.DecayTime.UpperLimit = upper;
             component.Constraint.DecayTime.IsFixed = false;
             component.Constraint.Contribution.IsFixed = false;
-            component.Value.DecayTime = seedTau[i];
-            component.Value.Amplitude = seedAmp[i];
+            component.Value.DecayTime = (float)seedTau[i];
+            component.Value.Amplitude = (float)seedAmp[i];
             i++;
         }
         if (i != order) throw new InvalidDataException("Missing ISS component.");

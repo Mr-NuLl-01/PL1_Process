@@ -1,4 +1,4 @@
-# PL1 Process 2.9 · 快速上手
+# PL1 Process 2.9.1 · 快速上手
 
 完整解压 Windows 包，双击 **PL1_Process.exe**，初次打开显示合成示例。计算只用本机 CPU，无需安装 Python 或 CUDA。请保持程序窗口运行，结束时用「文件 → 退出」。
 

@@ -11,16 +11,16 @@ from .analysis import _fractions, _safe, residual_diagnostics
 
 _STOPS = frozenset(("ConvergedOnEpsF", "ConvergedOnEpsX"))
 _REASONS = (
-    "窗口计数不足，未调用原厂拟合器",
-    "已按窗内首个最高组换算并核对原厂预测",
-    "已核对原厂预测，原厂停止原因未确认为收敛",
-    "原厂参数、统计量或预测缺失、非有限或不在数值域内",
-    "原厂寿命非正或振幅为负，不换算",
-    "原厂分量振幅为零，仅保留原阶次原始输出",
-    "换算后无法逐组重建原厂预测，不提供可比估计",
-    "换算结果超出有限正参数范围，不提供可比估计",
-    "原厂固定背景与请求不一致，不提供可比估计",
-    "从 T1 换算至窗内最高组的初值超出浮点范围，未调用原厂拟合器",
+    "无光子或低于用户设置阈值，未调用原厂拟合器",
+    "保留原厂返回值",
+    "保留原厂返回值；原厂停止原因未确认为收敛",
+    "原厂未返回有限的参数或曲线",
+    "保留原厂返回值；有非正常符号的参数",
+    "保留原厂返回值；有分量振幅为零",
+    "保留作兼容的旧状态码",
+    "保留作兼容的旧状态码",
+    "保留原厂返回值；返回背景与设定不一致",
+    "初值换算超出浮点范围，未调用原厂拟合器",
 )
 
 
@@ -34,6 +34,8 @@ class Snapshot:
         self.maps = fit._empty(size, k, cfg.model_choice, cfg.loss, manual=cfg.manual_parameters)
         self.maps["support_pixels"] = np.zeros(size, dtype=np.int32)
         self.maps["gate_start"] = np.full(size, float(cfg.start))
+        for key in ("iss_tau_amplitude_reported", "iss_tau_fraction_reported", "iss_replay_error"):
+            self.maps[key] = np.full(size, np.nan)
         self.candidates = fit.empty_candidates(size, cfg)
         self.meta = dict(
             engine="iss", assembly_version="", assembly_sha256=digest,
@@ -42,7 +44,8 @@ class Snapshot:
             tau_bounds_ns=[float(grid.lo), float(grid.hi)], stop_reasons=["NotSubmitted"],
             reasons=list(_REASONS), background_mode=cfg.background_mode,
             model_reference="First maximum group inside the gate. A and Offset in counts/group.",
-            model_check="All groups: abs(delta) <= 1e-8 * max(1, abs(ISS model)).",
+            model_check="Diagnostic only: maximum relative difference from native replay; no threshold or masking.",
+            reported_policy="Keep raw numerical returns and grouped model independently of quality or stop reason.",
             residual_semantics="Raw ISS IntensityRes over [first_group, stop_group), last value retained.",
             seed_policy="One start. Supplied rows or PL1 moment initialization, converted to the peak group.",
             loss="measured_wls",
@@ -53,6 +56,9 @@ class Snapshot:
             "iteration_count": np.full(size, -1, dtype=np.int32),
             "peak_group": np.full(size, -1, dtype=np.int32),
             "comparable": np.zeros(size, dtype=bool),
+            "returned": np.zeros(size, dtype=bool),
+            "curve_available": np.zeros(size, dtype=bool),
+            "model_replay_error": np.full(size, np.nan),
         }
         for name in ("chi_square", "background", "background_init", "wls"):
             self.arrays[name] = np.full(size, np.nan)
@@ -113,80 +119,91 @@ class Snapshot:
             wls = ((observed-pred)**2/np.maximum(observed, 1.)).sum(axis=1)
         out["wls"][rows] = wls
         self.maps["start_count"][rows] = 1
-        reason = out["reason_code"]
-        reason[rows] = 3
-        valid = (np.isfinite(values[:, :2+3*k+m]).all(axis=1)
-                 & np.isfinite(wls) & (values[:, 1] >= 0.) & (pred >= 0.).all(axis=1))
-        if self.cfg.background is not None:
-            wrong = valid & (values[:, 1] != request[:, 0])
-            reason[rows[wrong]] = 8
-            valid &= ~wrong
-        invalid = valid & ((tau <= 0).any(axis=1) | (amp < 0).any(axis=1))
-        reason[rows[invalid]] = 4
-        valid &= ~invalid
-        zero = valid & (amp == 0).any(axis=1)
-        reason[rows[zero]] = 5
-        self.maps["status"][rows[zero]] = 5
-        valid &= ~zero
-        if not valid.any():
-            return
-        converged = np.array([reason in _STOPS for reason in codes])
-        area = self.maps["support_pixels"][rows]
-        for count in np.unique(area[valid]):
-            idx = valid & (area == count)
-            cfg = self.cfg
-            if cfg.background is not None:
-                cfg = replace(cfg, background=cfg.background * int(count))
-            self._convert(rows[idx], cfg, observed[idx], pred[idx], wls[idx], converged[idx])
+        # A warning or a failed conversion to another coordinate system
+        # must never suppress the original parameters, curve, or residual.
+        fraction = out["fraction"][rows]
+        curve = np.isfinite(pred).all(axis=1)
+        returned = np.isfinite(tau).all(axis=1) & np.isfinite(amp).all(axis=1) & np.isfinite(values[:, 1])
+        done = np.array([code in _STOPS for code in codes], dtype=bool)
+        out["returned"][rows] = returned
+        out["curve_available"][rows] = curve
+        out["comparable"][rows] = curve
+        physically_signed = (tau <= 0).any(axis=1) | (amp < 0).any(axis=1) | (values[:, 1] < 0)
+        zero = (amp == 0).any(axis=1)
+        bound = ((tau <= self.grid.lo * 1.00001) | (tau >= self.grid.hi * .99999)).any(axis=1)
+        split = np.diff(np.sort(tau, axis=1), axis=1)
+        close = (split < .03 * np.sort(tau, axis=1)[:, :-1]).any(axis=1)
+        wrong_b = np.zeros(len(rows), bool) if self.cfg.background is None else (values[:, 1] != request[:, 0])
+        out["reason_code"][rows] = np.select(
+            [~(returned | curve), physically_signed, wrong_b, zero, ~done],
+            [3, 4, 8, 5, 2], default=1
+        )
+        self.maps["status"][rows] = np.select(
+            [~(returned | curve), physically_signed | bound, zero | close, ~done],
+            [7, 4, 5, 6], default=0
+        )
+        self.maps["valid"][rows] = returned | curve
+        self.maps["converged"][rows] = done
+        # The primary raw exports are engine_data arrays containing vendor
+        # values verbatim. Named PL1 lifetime layers still mean their named
+        # T1/native-bin quantities; an undefined conversion stays missing.
+        if returned.any():
+            self._record_values(rows[returned], observed[returned], pred[returned], wls[returned], fraction[returned])
 
-    def _convert(self, rows, cfg, observed, pred, wls, done):
-        """Compare an exact native-bin geometric sum against the returned model.
-
-        The DLL optimized the parameters. PL1 only evaluates their Jacobian,
-        local WLS curvature, diagnostics and existing rejection criteria.
-        """
-        out, grid = self.arrays, self.grid
+    def _record_values(self, rows, observed, pred, wls, fraction):
+        out, maps, cfg = self.arrays, self.maps, self.cfg
+        k = cfg.components
         tau = out["tau"][rows]
-        shift = (out["peak_group"][rows]-self.meta["first_group"])*self.meta["step_ns"]
-        bg = out["background"][rows]/cfg.rebin
-        out["reason_code"][rows] = 7
+        a_raw = out["amp"][rows]
+        bg = out["background"][rows] / cfg.rebin
+        shift = (out["peak_group"][rows] - self.meta["first_group"]) * self.meta["step_ns"]
         with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
-            q = cfg.dt_ns/tau
-            group_factor = np.expm1(-cfg.rebin*q)/np.expm1(-q)
-            log_amp = np.log(out["amp"][rows]) + shift[:, None]/tau - np.log(group_factor)
-            amp = np.exp(log_amp)
-        safe = (np.isfinite(amp) & (amp > 0) & np.isfinite(q) & (q > 0)).all(axis=1)
-        if not safe.any():
-            return
-        rows, observed, pred = rows[safe], observed[safe], pred[safe]
-        wls, done, bg = wls[safe], done[safe], bg[safe]
-        pars = np.column_stack((amp[safe], tau[safe]))
-        if cfg.background is None:
-            pars = np.column_stack((pars, np.maximum(bg, 1.e-12)))
-        theta = np.log(pars)
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            model, jac = fit._model(np, theta, grid.left, grid.widths, cfg, derivative=True)
-            # The native log-intercept derivative has a numerical tangent at
-            # B=0. Compare with the actual raw offset, not that tangent.
-            if cfg.background is None:
-                model += (bg-pars[:, -1])[:, None]*grid.widths
-            match = (np.abs(model-pred) <= 1.e-8*np.maximum(1., np.abs(pred))).all(axis=1)
-            match &= np.isfinite(jac).all(axis=(1, 2))
-        out["reason_code"][rows] = 6
-        if not match.any():
-            return
-        rows, observed, pred = rows[match], observed[match], pred[match]
-        done, wls = done[match], wls[match]
-        _, info = fit._measured_normal(np, observed, pred, jac[match])
-        norm = np.maximum(pred, 1.e-150)
-        d = pred-observed+observed*(np.log(np.maximum(observed, 1.e-150))-np.log(norm))
-        dev = 2*np.maximum(0., d.sum(axis=1))
-        result = np.column_stack((theta[match], wls, done, info.reshape(len(rows), -1), dev))
-        out["reason_code"][rows] = np.where(done, 1, 2)
-        out["comparable"][rows] = True
-        self.maps["near_count"][rows] = done.astype(np.int16)
-        self.maps["start_spread"][rows] = 0.
-        fit._record(self.maps, rows, result, grid, cfg, candidates=self.candidates)
+            q = cfg.dt_ns / tau
+            group_factor = np.expm1(-cfg.rebin*q) / np.expm1(-q)
+            amp = a_raw * np.exp(shift[:, None]/tau) / group_factor
+            amp = np.where(a_raw == 0., 0., amp)
+            amp = np.where(np.isfinite(amp), amp, np.nan)
+            t1alpha = np.sum(amp*tau, axis=1) / np.sum(amp, axis=1)
+            t1int = np.sum(amp*tau**2, axis=1) / np.sum(amp*tau, axis=1)
+            f = amp * np.expm1(-self.grid.n*q) / np.expm1(-q)
+            f /= np.sum(f, axis=1, keepdims=True)
+            raw_f = np.sum(fraction * tau, axis=1)
+            raw_a = np.sum(a_raw * tau, axis=1) / np.sum(a_raw, axis=1)
+            if cfg.export_axis:
+                translate = np.exp((cfg.start*cfg.dt_ns)/tau)
+                a0 = amp*translate
+                export = np.sum(a0*tau**2, axis=1) / np.sum(a0*tau, axis=1)
+            model = bg[:, None]*self.grid.widths
+            for j in range(k):
+                l = self.grid.left[None,:]
+                widths = self.grid.widths[None,:]
+                qj = q[:,j,None]
+                model = model + amp[:,j,None] * np.exp(-qj*l) * np.expm1(-qj*widths)/np.expm1(-qj)
+            rx = np.max(np.abs(model-pred)/np.maximum(1.,np.abs(pred)), axis=1)
+        finite_or_missing = lambda v: np.where(np.isfinite(v), v, np.nan)
+        out["model_replay_error"][rows] = finite_or_missing(rx)
+        for j in range(k):
+            maps[f"tau_{j+1}"][rows] = tau[:,j]
+            maps[f"amp_{j+1}"][rows] = amp[:,j]
+            maps[f"window_fraction_{j+1}"][rows] = finite_or_missing(f[:,j])
+        maps["iss_tau_amplitude_reported"][rows] = finite_or_missing(raw_a)
+        maps["iss_tau_fraction_reported"][rows] = finite_or_missing(raw_f)
+        maps["iss_replay_error"][rows] = finite_or_missing(rx)
+        maps["background"][rows] = bg
+        maps["tau_amp"][rows] = finite_or_missing(t1alpha)
+        maps["tau_int"][rows] = finite_or_missing(t1int)
+        if k > 1:
+            maps["used_components"][rows] = k
+        if cfg.export_axis:
+            maps["tau_export_int"][rows] = finite_or_missing(export)
+        dof = len(self.grid.left)-self.grid.p
+        if dof > 0:
+            maps["wls_reduced"][rows] = finite_or_missing(wls/dof)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                good = np.isfinite(pred).all(1) & (pred >= 0).all(1) & ((observed == 0) | (pred > 0)).all(1)
+                term = np.where(observed == 0, 0., observed*(np.log(observed)-np.log(pred)))
+                poisson_dev = np.where(good, 2*np.maximum(0., (pred-observed+term).sum(1))/dof, np.nan)
+            maps["quality"][rows] = finite_or_missing(poisson_dev)
 
     def freeze(self):
         maps = {name: value.reshape(self.shape) for name, value in self.maps.items()}
@@ -198,7 +215,7 @@ class Snapshot:
         for arrays in (maps, records, raw):
             for array in arrays.values():
                 array.flags.writeable = False
-        note = "ISS VistaVision · Tail · CPU · 原厂分组预测与原始残差独立保存，可比值使用 PL1 数值筛查。"
+        note = "ISS VistaVision · Tail · CPU · 原厂分组预测与原始残差独立保存，诊断不筛除返回值。"
         return fit.MapResult(maps, "cpu", note, records), dict(metadata=self.meta, arrays=raw)
 
 
@@ -219,7 +236,7 @@ def trace(work, point, run, index):
     source = "map" if index else "live"
     packed = work._pack_trace(stored, result.backend, result.note, bounds, raw, settings,
                               cfg, source, point, candidate)
-    if vendor["comparable"] and (stored["valid"] or (candidate and candidate["available"])):
+    if vendor["curve_available"]:
         # Native samples and component traces are derived. The sum and
         # residual on the grouped axis use the vendor model itself.
         measured = np.asarray(packed["obs"], dtype=float)

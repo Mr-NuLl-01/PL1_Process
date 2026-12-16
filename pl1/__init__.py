@@ -1,3 +1,3 @@
 """PL1 Process – local time-resolved photoluminescence image processing."""
 
-__version__ = "2.9.0"
+__version__ = "2.9.1"

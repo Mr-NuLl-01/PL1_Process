@@ -773,8 +773,8 @@ async function poll(job) {
       await layerUpdate(result,prefer);
       if(app.traceSource==='map')await getPoint();
       if(!result.fit.valid)say(result.fit.candidate_count?
-        '没有有效点。可点击右图回放异常候选，或切换“包含有限候选”。':
-        '没有像素通过检查。请查看状态码图并调整窗口、模型或计数阈值。',true);
+        '没有拟合数值。请查看该点的状态和计数。':
+        '没有像素返回拟合数值。请查看状态码图。',true);
       else if(result.fit.backend.includes('cpu')&&app.meta.cuda&&app.cfg.backend==='auto') say(result.fit.note,true);
     } else if(result.stage==='cancelled') say('已取消，保留此前完成的图层。');
     else say(result.error,true);
@@ -785,7 +785,7 @@ async function runMap() {
   if(app.job||!app.ws.has_trace||!readControls())return;
   lockJob({job:-1});
   try {
-    const job=await post('run',{settings:app.cfg,include_candidates:true});
+    const job=await post('run',{settings:app.cfg});
     lockJob(job);poll(job);
   } catch(e){lockJob(null);error(e);}
 }
@@ -1546,7 +1546,7 @@ click('trace-expand',()=>{
     const b=g.background?baseCaption(g,g.background.value).replace('\n','，'):'';
     const short=(c.stop-c.start)%c.rebin;
     $('trace-note').textContent=[gateNames[c.gate_mode],gate,short?'末拟合组 '+short+' 道':'',
-      b&&kind+' '+b,!t.values.valid&&t.reason,supportText(t),peakSummary(t)].filter(Boolean).join(' · ');
+      b&&kind+' '+b,(!t.values.valid||t.values.status!==0)&&t.reason,supportText(t),peakSummary(t)].filter(Boolean).join(' · ');
     probe(bin>=left&&bin<left+width?bin:left+Math.floor(width/2));
   }
   const center=k=>{bin=k;render(k-Math.ceil(ws.n/+$('trace-zoom').value)/2);};
@@ -2082,7 +2082,7 @@ function figureData(m,slot,format,opts={}) {
   const view={...m.view,...opts.view,...markers};
   const display=Object.fromEntries(app.maps.filter(Boolean).map(map=>[map.key,{...map.view,...markers}]));
   return {...pointData(),key:m.key,view,bins:app.histBins,histogram:histSpec(m.key),
-          format,display,figure:opts.figure};
+          format,display,figure:opts.figure,numeric_normalized:opts.numeric_normalized===true};
 }
 let previewURL=null;
 function figureSetup(slot){
@@ -2191,6 +2191,7 @@ async function download(format,slot) {
     else parsed=opts;
   }
   if(format.startsWith('hist_'))parsed={figure:{dpi:opts.figure?.dpi||300}};
+  if(['csv','tif'].includes(format))parsed={numeric_normalized:$('ex-numeric-normalize')?.checked===true};
   try {
     for(const b of all('#d-body .menu-btn'))b.disabled=true;
     const file=await post('export',figureData(m,slot,
@@ -2206,8 +2207,7 @@ function exportAvailability() {
   for(const name of ['trace','parameters','trace_bundle'])$('dl-'+name).disabled=!app.ws.has_trace||!app.trace;
   $('dl-bundle').disabled=dirty()||(app.ws.has_trace&&!app.trace);
   $('export-tip').textContent=outdated?'当前拟合参数已改变。请重算全图，或单独导出原图像素曲线。'
-    :m.normalized?'当前图层数值表使用全图归一化值；直方图按自己的设置。完整包含原始量纲。'
-    :'CSV 和 TIFF 保存原值；图件和直方图各自采用当前设置。';
+    :'CSV 和 TIFF 默认保存原值；只有勾选下方选项才导出归一化数值。图件和直方图各自采用当前设置。';
   if(app.ws.fit?.include_candidates)$('export-tip').textContent+=' 结果图包含未通过筛查的触界或退化候选。';
   if(candidateOf(app.trace))$('export-tip').textContent+=' 当前曲线为异常候选。';
 }
@@ -2216,6 +2216,7 @@ function exportDialog(){
   const m=app.ws.meta;
   modal('导出结果'+(m.frame_count>1?' · 第 '+(m.frame+1)+' / '+m.frame_count+' 帧':''),`<label>当前图层<select id="ex-layer"></select></label>
     <p id="export-tip" class="hint" style="margin-top:9px"></p>
+    <label><input type="checkbox" id="ex-numeric-normalize">单独归一化数值 CSV / TIFF（0–1）</label>
     <div class="d-grid">${menu('dl-tif','picture','数值 TIFF','32 位浮点 / 原始网格')}
       ${menu('dl-csv','grid','矩阵 CSV','Y 行 × X 列')}
       ${menu('dl-figure','sliders','图件设置','标题、坐标、裁切、标尺和图件预览')}

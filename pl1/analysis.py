@@ -64,27 +64,10 @@ class MapRun:
                     unavailable_count=int(maps["valid"].size)-valid-count, valid=valid)
 
     def with_candidates(self, enabled):
-        """Change displayed estimates only. Never mutate or refit the snapshot."""
+        """Legacy API compatibility. Every returned value is already shown."""
         if type(enabled) is not bool:
             raise ValueError("候选开关应为布尔值")
-        if enabled == self.include_candidates:
-            return self
-        base = self.accepted_maps if self.include_candidates else self.result.maps
-        if not enabled:
-            return replace(self, result=replace(self.result, maps=base),
-                           include_candidates=False, accepted_maps=None)
-        mask = base["candidate_mask"]
-        selected = dict(base, candidate_included=mask)
-        fields = self.result.candidates
-        if np.any(mask):
-            fields = {**fields, **_fractions(fields, self.settings.fit.components)}
-            for key in _candidate_estimates(self.settings.fit.components):
-                if key in fields and key in selected:
-                    v = np.where(mask, fields[key], base[key])
-                    v.flags.writeable = False
-                    selected[key] = v
-        return replace(self, result=replace(self.result, maps=selected),
-                       include_candidates=True, accepted_maps=base)
+        return self
 
 
 def _candidate_estimates(k):
@@ -177,7 +160,7 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
     cfg = fit.FitConfig(
         dt_ns=dataset.bin_ns, start=start, stop=stop, components=components, rebin=rebin,
         bounds_policy=bounds_policy,
-        min_counts=_real(params.get("min_counts", 50), "最低光子数"),
+        min_counts=_real(params.get("min_counts", 0), "最低光子数"),
         backend=backend, tau_min_ns=tau_min, tau_max_ns=tau_max, max_iter=iters,
         background=fixed, background_start=params.get("background_start"),
         background_stop=params.get("background_stop"), model_choice=choice, loss=loss, export_axis=export_axis,
@@ -349,7 +332,11 @@ _METRICS = {
     "candidate_mask": ("可回放异常候选", "Available rejected candidates", "0 / 1", "grayscale"),
     "last_iteration_mask": ("未收敛·末次迭代候选", "Unconverged last iterate", "0 / 1", "grayscale"),
     "candidate_included": ("已纳入异常候选", "Included rejected candidates", "0 / 1", "grayscale"),
-    "valid": ("有效像素", "Validity mask", "0 / 1", "grayscale"),
+    "iss_tau_amplitude_reported": ("ISS 原厂振幅加权", "ISS reported amplitude-weighted lifetime", "ns", "turbo"),
+    "iss_tau_fraction_reported": ("ISS 原厂分数加权", "ISS reported fraction-weighted lifetime", "ns", "turbo"),
+    "iss_replay_error": ("ISS 重建差异（诊断）", "ISS replay difference (diagnostic)", "relative", "turbo"),
+    "reference_drift": ("参考暗窗漂移（诊断）", "Reference window drift (diagnostic)", "0 / 1", "grayscale"),
+    "valid": ("有拟合数值", "Fit output present", "0 / 1", "grayscale"),
     "status": ("状态码", "Fit status", "code", "turbo"),
     "preview_ns": ("文件预览值", "File preview (not refitted)", "ns", "inferno"),
     "mean_arrival": ("平均到达时间", "Mean arrival time", "ns", "magma"),
@@ -494,15 +481,17 @@ class Analysis:
             self.native["preview_ns"] = dataset.preview_ns[channel]
         self.global_trace = self.counts.sum(axis=(0, 1), dtype=np.float64)
         self.active = dataset.metadata.get("active_bins") or [0, self.n]
-        self.peak = int(gating.supported_peak(self.global_trace, self.active))
+        lo, hi = self.active
+        gate_counts = self.global_trace[lo:hi]
+        self.peak = int(lo+np.argmax(gate_counts)) if gate_counts.size and np.max(gate_counts) > 0 else -1
         self.resolutions = resolution_options(self.n)
         self.preferred_rebin = next((r["rebin"] for r in self.resolutions if r["res"] <= 320),
                                     self.resolutions[-1]["rebin"])
         # A nominal global start is useful for manual edits, but local gates
         # are always computed on the exact count support selected for fitting.
         active = self.active
-        start = min(active[1]-1, self.peak+self.preferred_rebin) if self.peak >= 0 else active[1]-1
-        self.defaults = dict(start=start, stop=active[1], components=1, min_counts=50,
+        start = self.peak if self.peak >= 0 else active[0]
+        self.defaults = dict(start=start, stop=active[1], components=1, min_counts=0,
                              rebin=self.preferred_rebin, radius=0, backend="auto",
                              background=None, background_start=None, background_stop=None,
                              tau_min_ns=None, tau_max_ns=None, max_iter=80,
@@ -525,7 +514,7 @@ class Analysis:
             width=self.width, n=self.n, dt=self.dataset.bin_ns, peak=self.peak,
             raw_peak=int(np.argmax(self.global_trace)),
             total=self.intensity.sum(dtype=np.uint64), meta=self.dataset.metadata,
-            defaults={**self.defaults, "gate_mode": "local_after"}, resolutions=self.resolutions,
+            defaults={**self.defaults, "gate_mode": "manual"}, resolutions=self.resolutions,
             native=[metric(k) for k in self.native],
         ))
 

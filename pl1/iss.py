@@ -229,9 +229,10 @@ def _request(groups, area, cfg, grid):
         seed[use, 1:1+k] = tau
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             seed[use, 1+k:] = pars[:, :k]*group*np.exp(-peak[use, None]*r*q)
-    # Extreme peak displacements can underflow a fast-component start.
-    # Do not clip it, substitute a new start or discard other map pixels.
-    usable = np.isfinite(seed).all(axis=1) & (seed[:, 1:] > 0).all(axis=1)
+    # Zero amplitude is representable and the vendor accepts it. A
+    # vanishing starting weight must not suppress the measured histogram.
+    usable = (np.isfinite(seed).all(axis=1) & (seed[:, 1:1+k] > 0).all(axis=1)
+              & (seed[:, 1+k:] >= 0).all(axis=1))
     return np.column_stack((seed, groups)), first+peak, usable
 
 

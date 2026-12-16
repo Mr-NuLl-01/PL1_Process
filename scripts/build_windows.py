@@ -26,7 +26,7 @@ STATIC = ("engines.js", "engines.css", "workbench.js", "paper.js", "paper.css", 
 MODULES = ("engines", "dual", "iss", "iss_result", "candidates", "parallel", "fixed", "paper", "kinetics", "studio", "stability", "__init__", "__main__", "analysis", "cli", "examples", "exports", "fit", "gating",
            "reader", "reference", "results", "server", "workspace", "tiff",
            "distribution", "figures", "phasor", "ffs", "acquisition", "projection", "protocol", "textdata")
-DOCS = ("engines", "kinetics", "user-guide", "development", "format", "fitting", "exports",
+DOCS = ("bin2-calibration", "engines", "kinetics", "user-guide", "development", "format", "fitting", "exports",
         "figures", "Phasor", "ffs", "acquisition", "quickstart", "frames", "protocol", "TXT")
 DOC_IMAGES = ("synthetic-intensity.png", "synthetic-lifetime.png",
               "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
@@ -71,7 +71,7 @@ def icon(output):
 def _notices(folder):
     target = folder / "notices"
     target.mkdir()
-    for name in ("numpy", "pillow", "pyinstaller"):
+    for name in ("numpy", "pillow", "scipy", "pyinstaller"):
         package = md.distribution(name)
         for item in package.files or ():
             if (".dist-info" in str(item) and "license" in str(item).lower()
@@ -84,7 +84,7 @@ def _notices(folder):
             break
     (target / "versions.txt").write_text(
         f"CPython {platform.python_version()}\n" +
-        "".join(f"{name} {md.version(name)}\n" for name in ("numpy", "pillow", "pyinstaller")),
+        "".join(f"{name} {md.version(name)}\n" for name in ("numpy", "pillow", "scipy", "pyinstaller")),
         encoding="utf-8",
     )
 
@@ -113,9 +113,10 @@ def freeze(temp, folder, *, build_only=False):
     if os.name == "nt":
         command.extend(["--icon", str(ico), "--hide-console", "minimize-early",
                         "--add-data", f"{compile_host(temp)}{os.pathsep}pl1"])
-    for package in ("cupy", "cupyx", "matplotlib", "pandas", "scipy", "tkinter", "IPython",
+    for package in ("cupy", "cupyx", "matplotlib", "pandas", "tkinter", "IPython",
                     "notebook", "PySide6", "PyQt5", "PyQt6", "torch", "pytest", "playwright"):
         command.extend(["--exclude-module", package])
+    command.extend(["--hidden-import", "scipy.optimize", "--collect-submodules", "pl1_bin2"])
     for asset in STATIC:
         command.extend(["--add-data", f"{ROOT / 'pl1' / 'static' / asset}{os.pathsep}pl1/static"])
     command.append(str(ROOT / "pl1" / "__main__.py"))
@@ -127,7 +128,7 @@ def freeze(temp, folder, *, build_only=False):
 
 
 def smoke_bundle(binary, temp):
-    for parts in (["--help"], ["doctor"], ["examples", "-o", str(temp / "generated")],
+    for parts in (["--help"], ["bin2-calibration", "--check-runtime"], ["doctor"], ["examples", "-o", str(temp / "generated")],
                   ["inspect", str(temp / "generated" / "Helix_mono.iss-tdflim")],
                   ["run", str(temp / "generated" / "Helix_mono.iss-tdflim"),
                    "--backend", "cpu", "--point", "48", "36", "-o", str(temp / "analysis")],
@@ -203,6 +204,12 @@ def add_instructions(folder, executable):
         shutil.copyfile(ROOT / "docs" / f"{name}.md", folder / "docs" / f"{name}.md")
     shutil.copyfile(ROOT / "README.md", folder / "README.md")
     shutil.copyfile(ROOT / "LICENSE", folder / "LICENSE")
+    shutil.copyfile(ROOT / "DATA_RETENTION_zh.md", folder / "DATA_RETENTION_zh.md")
+    if executable.endswith(".exe"):
+        (folder / "PL1_Bin2_Calibration.cmd").write_text(
+            '@echo off\nchcp 65001 >nul\n"%~dp0PL1_Process.exe" bin2-calibration --wizard\npause\n',
+            encoding="ascii", newline="\r\n")
+
     (folder / "docs" / "manual.html").write_text(standalone_manual(), encoding="utf-8", newline="\n")
     (folder / "docs" / "assets").mkdir()
     for filename in ("README.md", *DOC_IMAGES):
@@ -223,7 +230,7 @@ def add_instructions(folder, executable):
         "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
         "5. 使用科研绘图输出多点 TRPL 或地图。工作区可保存参数与来源。退出请点文件 → 退出。\n\n"
         "默认以 ns 设置共用窗，实测加权 WLS。手选阶数固定。Native 高级设置可分别固定 Tau 和振幅。\n"
-        "桌面拟合默认按数值显示可回放候选。点“标出拟合不良点”统一着色，不改统计。\n"
+        "有限拟合返回值保留，异常诊断不删值。独立 Bin 2 校准另外启动，不修改默认结果。\n"
         "默认 Native。使用可选 ISS 时，先从设置选择可信且获授权的完整安装目录并启用。\n"
         "可选组件也可放在同级 engines/ISS，详见 docs/engines.md。双引擎对照在实验性功能。\n"
         "显示背景线只控制主图和放大图中的虚线与拖柄。科研绘图的背景单独设置。\n"

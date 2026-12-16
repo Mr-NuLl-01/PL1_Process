@@ -19,11 +19,12 @@ from .analysis import Analysis, MapRun, metric, _safe, pooled_reference, source_
 _ISS_METADATA = {
     "engine", "assembly_version", "assembly_sha256", "adc_step_ns", "step_ns", "rebin", "res",
     "first_group", "stop_group", "tau_bounds_ns", "stop_reasons", "reasons", "model_reference",
-    "model_check", "residual_semantics", "seed_policy", "loss", "background_mode",
+    "model_check", "residual_semantics", "seed_policy", "loss", "background_mode", "reported_policy",
 }
 _ISS_FIELDS = {
     "stop_reason", "chi_square", "iteration_count", "background", "tau", "amp", "fraction",
     "model", "residual", "comparable", "reason", "peak_group", "tau_init", "amp_init", "background_init",
+    "returned", "curve_available", "model_replay_error",
 }
 
 
@@ -51,6 +52,9 @@ def iss_fields(trace):
         "iss_chi_square": raw.get("chi_square"),
         "iss_iteration_count": raw.get("iteration_count"),
         "iss_comparable": raw.get("comparable"),
+        "iss_returned": raw.get("returned"),
+        "iss_curve_available": raw.get("curve_available"),
+        "iss_model_replay_error_diagnostic": raw.get("model_replay_error"),
         "iss_reason": raw.get("reason"),
         "iss_peak_group_0based": raw.get("peak_group"),
         "iss_background_counts_per_group": raw.get("background"),
@@ -323,8 +327,8 @@ def _record(analysis, run, arrays, display):
         "arrays": {k: analysis.metric(k) for k in arrays},
         "display_png_only": display, "status_codes": fit.STATUS,
         "readme": ("TIFF=float32, CSV=unscaled numeric matrix; raw intensity includes all bins. "
-                   "Unavailable lifetimes are NaN. A finite lifetime may be a rejected candidate. "
-                   "Use valid for accepted fits. PNG may be normalized or clipped for viewing. "
+                   "Missing or mathematically undefined quantities are NaN. Finite solver outputs remain. "
+                   "valid means an output is present, not that a physical claim is accepted. Status codes are diagnostic. PNG may be normalized or clipped for viewing. "
                    "Quick G and S use the original full gate, record period, harmonic 1, t0=0, "
                    "bin centres, no IRF or background correction; separate from the phasor dialog."),
     }
@@ -336,6 +340,7 @@ def _record(analysis, run, arrays, display):
             "note": run.result.note, "elapsed_seconds": run.seconds,
             "status_counts": dict(zip(codes.tolist(), counts.tolist())),
             "candidate_policy": run.policy(),
+            "retention": "Finite numerical returns are retained; status is advisory. User-specified thresholds and uncomputable results remain explicit.",
             "candidate_fields": {
                 "candidate_mask": "1 = rejected but replayable. Retains the original status code.",
                 "candidate_included": "1 = included in displayed estimate layers. Does not change valid.",
@@ -378,6 +383,11 @@ def _record(analysis, run, arrays, display):
                             "Alpha, fraction, tau_amp and tau_int can change with that origin. "
                             "Check a common tail gate for quantitative comparisons."),
             "pooled_reference": pooled_reference(analysis.global_trace, run.settings.fit),
+            "effective_tau_bound_rule": {
+                "minimum_ns": "explicit tau_min_ns, else dt_ns × rebin × (0.1 wide or 0.2 legacy)",
+                "maximum_ns": "explicit tau_max_ns, else actual gate width in ns × (20 wide or 10 legacy)",
+                "applies_to": "optimizer only; boundary diagnostics do not delete outputs",
+            },
             "background_mode": run.settings.fit.background_mode,
             "background_units": ("B: counts/native bin over actual spatial support; fixed input: counts/pixel/native bin. "
                                  "Reference: one disjoint aggregate observation with mean B * reference width. "
@@ -419,12 +429,18 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
     if figures is None:
         figures = ("intensity", "tau_amp", "tau_int", "quality", "status",
                    "tau_export_int", "wls_reduced", "tau_export_se", "origin_decades")
+    tiff_unrepresentable = []
     for key, arr in arrays.items():
         if not re.fullmatch(r"[a-z0-9_]+", key):
             raise ValueError("无效的输出字段")
         mapped = run is not None and key.removeprefix("delta__") in run.result.maps
-        for ext in ("tif", "csv"):
-            mapped_file(analysis, dest / f"{key}.{ext}", key, arr, candidate_policy=policy if mapped else None)
+        mapped_file(analysis, dest / f"{key}.csv", key, arr, candidate_policy=policy if mapped else None)
+        try:
+            mapped_file(analysis, dest / f"{key}.tif", key, arr, candidate_policy=policy if mapped else None)
+        except ValueError as exc:
+            if "float32 TIFF" not in str(exc):
+                raise
+            tiff_unrepresentable.append(key)
         if key in figures:
             view = display.get(key, {})
             marked = mapped and exports.markable(key) and view.get("mark_bad") is True
@@ -437,6 +453,8 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
                 h = exports.histogram(arr, bins=bins)
                 exports.export_histogram(dest / f"{key}_histogram.csv", h)
     metadata = _record(analysis, run, arrays, display)
+    if tiff_unrepresentable:
+        metadata["tiff_unrepresentable_csv_preserved"] = tiff_unrepresentable
     if run:
         from .protocol import recipe
         _json(dest / "fit_recipe.json", recipe(analysis, run.settings))

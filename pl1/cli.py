@@ -349,8 +349,9 @@ def _run(args):
         params["gate_mode"] = args.gate.replace("-", "_")
         from .gating import automatic_start
         nominal = automatic_start(work.peak, params["rebin"], params["gate_mode"])
-        params["start"] = (min(nominal, work.active[1]-1)
-                           if work.peak >= 0 else work.active[1]-1)
+        if args.start is None and params["gate_mode"] != "manual":
+            params["start"] = (min(nominal, work.active[1]-1)
+                               if work.peak >= 0 else work.active[0])
     if args.recipe is not None:
         from .protocol import load_recipe
         keys = ("engine", "components", "loss", "export_axis", "model_choice", "start", "gate", "stop",
@@ -457,6 +458,10 @@ def _batch(args):
 
 
 def main(argv=None):
+    supplied = list(sys.argv[1:] if argv is None else argv)
+    if supplied and supplied[0] == "bin2-calibration":
+        from pl1_bin2.__main__ import dispatch
+        return dispatch(supplied[1:])
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             # Keep console Chinese, including redirected output on Windows.

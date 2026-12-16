@@ -18,7 +18,7 @@ from . import candidates as rejected, fixed as constraints, projection, stabilit
 from .candidates import candidate_point, empty_candidates
 
 STATUS = {
-    0: "有效",
+    0: "已返回拟合数值",
     1: "窗口内光子数不足",
     2: "存在非有限或负计数",
     3: "窗口中未检测到显著衰减",
@@ -39,7 +39,7 @@ WARNING_FLAGS = {
     4: "近优初值解与所选解的寿命比相差至少 1.25 倍",
     8: "前两名 BIC 相差不到 2",
     16: "最慢寿命超过拟合窗口长度",
-    32: "同窗选阶仅一个候选通过数值筛查",
+    32: "只有一个阶数返回了可比较的 BIC",
 }
 
 
@@ -77,7 +77,7 @@ class FitConfig:
     stop: int | None = None
     components: int = 1
     rebin: int = 1
-    min_counts: float = 50
+    min_counts: float = 0
     backend: str = "cpu"
     tau_min_ns: float | None = None
     tau_max_ns: float | None = None
@@ -658,7 +658,7 @@ def _choose(first, second, p):
     d1, d2 = first[:, p], second[:, p]
     tied = np.abs(d2 - d1) < 1.e-7
     better = np.where(tied, second[:, p + 1] > first[:, p + 1], d2 < d1)
-    select = np.isfinite(second).all(1) & (better | ~np.isfinite(first).all(1))
+    select = np.isfinite(second[:, :p+1]).all(1) & (better | ~np.isfinite(first[:, :p+1]).all(1))
     return np.where(select[:, None], second, first)
 
 
@@ -880,6 +880,7 @@ def _empty(size: int, k: int, choice: str = "strict", loss: str = "poisson", exp
     out = {key: np.full(size, np.nan) for key in fields}
     out["status"] = np.full(size, 7, dtype=np.int16)
     out["valid"] = np.zeros(size, dtype=bool)
+    out["reference_drift"] = np.zeros(size, dtype=bool)
     out["converged"] = np.zeros(size, dtype=bool)
     if manual:
         out["evaluation_only"] = np.zeros(size, dtype=bool)
@@ -903,8 +904,10 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     dev = result[:, -1 if cfg.loss == "measured_wls" else p]
     done = result[:, p + 1].astype(bool)
     info = result[:, p+2:p+2+p*p].reshape(-1, p, p)
-    finite = np.isfinite(result).all(1)
-    info[~finite] = np.eye(p)
+    finite = np.isfinite(pars).all(1)
+    has_objective = np.isfinite(dev) & np.isfinite(result[:, p])
+    good_info = np.isfinite(info).all(axis=(1, 2))
+    info[~good_info] = np.eye(p)
     manual = cfg.manual_parameters
     free = cfg.free_parameters if manual else p
     observations = len(grid.left) + int(cfg.background_width > 0)
@@ -926,6 +929,7 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     else:
         bg = np.full(len(result), cfg.background)
     err = tau * se_log[:, k:2*k]
+    err[~good_info] = np.nan
     order = np.argsort(tau, axis=1)
     sorted_tau = np.take_along_axis(tau, order, axis=1)
     if not manual:
@@ -935,21 +939,18 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     area = a * np.expm1(-grid.n * q) / np.expm1(-q)
     collapse = np.any(area < .0001 * area.sum(1)[:, None], axis=1)
     collapse |= (np.diff(sorted_tau, axis=1) < .03 * sorted_tau[:, :-1]).any(1)
-    collapse |= eigen[:, 0] < 1.e-11
+    collapse |= (eigen[:, 0] < 1.e-11) | ~good_info
     bound = np.any((tau <= grid.lo * 1.00001) | (tau >= grid.hi * .99999), axis=1)
     if manual:
         alo, ahi = constraints.amplitude_bounds(cfg)
         bound |= ((a <= alo*1.00001) | (a >= ahi*.99999)).any(axis=1)
     status = np.select(
-        [~finite, bound, collapse, ~done], [7, 4, 5, 6], default=0
+        [~finite, bound, collapse, ~done | ~has_objective], [7, 4, 5, 6], default=0
     )
     out["status"][indices] = status
     out["converged"][indices] = done & finite & (free > 0)
     out["info_min_eigen"][indices] = np.where(finite & (free > 0), eigen[:, 0], np.nan)
-    if candidates is not None:
-        rejected.capture(candidates, indices, cfg, grid, status, done, a, tau, area, bg, dev,
-                         result[:, p], observations-free, eigen[:, 0])
-    keep = status == 0
+    keep = finite
     ix = indices[keep]
     out["valid"][ix] = True
     if manual:
@@ -965,9 +966,9 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     if cfg.background is None:
         slow = k + order[keep, -1]
         row = np.flatnonzero(keep)
-        cov = (vec[row, slow] * vec[keep, -1] / eigen[keep]).sum(axis=1)
+        cov = (vec[row, slow] * vec[keep, -1] / np.maximum(eigen[keep], 1.e-14)).sum(axis=1)
         corr = cov / np.sqrt(invdiag[row, slow] * invdiag[keep, -1])
-        out["slow_bg_corr"][ix] = np.clip(corr, -1., 1.)
+        out["slow_bg_corr"][ix] = np.where(good_info[keep], np.clip(corr, -1., 1.), np.nan)
     else:
         out["slow_bg_corr"][ix] = 0.
     if cfg.export_axis:
@@ -986,18 +987,19 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     fraction = area[keep] / area[keep].sum(axis=1, keepdims=True)
     if not manual or sum(cfg.tau_fix) < k:
         out["max_relative_se"][ix] = np.nanmax(err/tau, axis=1) if manual else (err/tau).max(1)
-    flags = ((out["max_relative_se"][ix] >= .5).astype(np.int16)
+    flags = (((out["max_relative_se"][ix] >= .5) | ~good_info[keep]).astype(np.int16)
              | 2 * (np.abs(out["slow_bg_corr"][ix]) >= .95)
              | 4 * (out["start_spread"][ix] >= stability.LOG_SPREAD_WARNING)
              | 16 * (sorted_tau[keep, -1] > grid.n * cfg.dt_ns))
     out["warning_flags"][ix] = flags
-    out["reliability"][ix] = np.where(flags, 1, 2)
+    out["reliability"][ix] = np.where((flags != 0) | (status[keep] != 0), 1, 2)
     out["background"][ix] = bg[keep]
-    out["quality"][ix] = dev[keep] / (observations - free)
+    out["quality"][ix] = np.where(np.isfinite(dev[keep]), dev[keep] / (observations - free), np.nan)
     if cfg.loss == "measured_wls":
-        out["wls_reduced"][ix] = result[keep, p] / (observations - free)
+        score = result[keep, p]
+        out["wls_reduced"][ix] = np.where(np.isfinite(score), score / (observations - free), np.nan)
     else:
-        out["bic"][ix] = dev[keep] + free * np.log(observations)
+        out["bic"][ix] = np.where(has_objective[keep], dev[keep] + free * np.log(observations), np.nan)
     if k == 1:
         out["tau_amp"][ix] = out["tau_int"][ix] = tau[:, 0]
     else:
@@ -1061,7 +1063,7 @@ def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference, *, candidates=No
         solve(values, rr, spec, control, highest)
         out[f"bic_{order}"][rows] = values["bic"]
         out[key][rows] = values["status"]
-        criterion = np.where(values["valid"], values["bic"], np.inf)
+        criterion = np.where(values["valid"] & np.isfinite(values["bic"]), values["bic"], np.inf)
         better = criterion < best - 1.e-7
         second = np.where(better, best, np.minimum(criterion, second))
         best = np.where(better, criterion, best)
@@ -1071,7 +1073,7 @@ def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference, *, candidates=No
             # If all fail, retain diagnostics for the last attempted order.
             selected = rows[update]
             for field, array in values.items():
-                if field != "counts":
+                if field not in ("counts", "reference_drift"):
                     out[field][selected] = array[update]
             out["used_components"][rows[better]] = order
     gap = np.isfinite(second)
@@ -1141,17 +1143,6 @@ def _run(data, cfg, grid, xp, progress, cancel, *, candidates=None):
         good = valid & np.isfinite(total)
         out["counts"][sl] = np.where(good, total, np.nan)
         low = (total < cfg.min_counts) | (total <= 0)
-        # Under a flat histogram with N arrivals, the conditional standard
-        # error of the mean bin is sqrt(Var_uniform/N). Require a 2σ shift.
-        center = (grid.n - 1) * .5
-        shift = np.sum(y * (center - grid.centers), axis=1)
-        var = np.dot(grid.widths, (center - grid.centers)**2) / grid.n
-        decay = shift > 2 * np.sqrt(var * np.maximum(total, 0))
-        if cfg.background is not None:
-            decay &= total > cfg.background * grid.n
-        missed = good & ~low & ~decay
-        if np.any(missed):
-            decay[missed] = _early_excess(y[missed], total[missed], grid, cfg.background)
         reference = None
         drift = np.zeros(len(y), dtype=bool)
         if cfg.background_width:
@@ -1159,9 +1150,10 @@ def _run(data, cfg, grid, xp, progress, cancel, *, candidates=None):
             reference = window.sum(1, dtype=np.float64)
             good &= np.isfinite(reference) & (window >= 0).all(1)
             drift = reference_drift(window)
-        out["status"][sl] = np.select([~good, low, ~decay, drift], [2, 1, 3, 8], default=7)
+        out["status"][sl] = np.select([~good, low], [2, 1], default=7)
+        out["reference_drift"][sl] = drift
         _copy_rejection(out, sl)
-        fit = good & ~low & decay & ~drift
+        fit = good & ~low
         if np.any(fit):
             extra = reference[fit] if reference is not None else None
             _fit_orders(out, rows[fit], xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel,
@@ -1238,9 +1230,11 @@ def replay_trace(y, cfg: FitConfig, values: dict, backend: str, note: str = "") 
     if values["valid"]:
         used = int(values.get("used_components", cfg.components))
         pars = [values[f"{key}_{i+1}"] for key in ("amp", "tau") for i in range(used)]
-        # Replay the stored rate, including an exact boundary optimum B=0.
-        frozen = replace(cfg, components=used, background=values["background"])
-        fitted = _model(np, np.log([pars]), grid.left, grid.widths, frozen)[0]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            a, tau = np.asarray(pars[:used]), np.asarray(pars[used:])
+            q = cfg.dt_ns / tau
+            signal = a[:,None]*np.exp(-q[:,None]*grid.left) * (np.expm1(-q[:,None]*grid.widths)/np.expm1(-q[:,None]))
+            fitted = np.sum(signal, axis=0) + values["background"]*grid.widths
     return PointResult(values, time_ns, observed, fitted, observed - fitted, backend, note)
 
 

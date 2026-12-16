@@ -151,7 +151,9 @@ def _solve(data, cfg, mode, active, global_peak, progress, cancel, override, off
     elif mode == "shared":
         peaks = np.full(n, global_peak, dtype=np.int64)
     else:
-        peaks = supported_peak(data, active, cancel, stop=cfg.stop).reshape(-1)
+        lo, hi = active[0], min(active[1], cfg.stop)
+        signal = data[..., lo:hi]
+        peaks = np.where(signal.max(-1)>0, lo+signal.argmax(-1), -1).reshape(-1)
     starts = peaks + offset if override is not None else automatic_start(peaks, cfg.rebin, mode)
     # A failed detection or late peak must not jump to the beginning of
     # acquisition. Only manual mode can select an arbitrary interval.

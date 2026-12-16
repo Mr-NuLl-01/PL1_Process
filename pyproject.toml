@@ -4,17 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pl1-process"
-version = "2.9.0"
+version = "2.9.1"
 description = "Local TRPL and single-photon time-domain mapping workbench"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3", "Pillow>=10.2,<14"]
 readme = "README.md"
 
+[project.optional-dependencies]
+calibration = ["scipy>=1.15,<2"]
+
 [project.scripts]
 pl1-process = "pl1.cli:main"
 
 [tool.setuptools]
-packages = ["pl1"]
+packages = ["pl1", "pl1_bin2"]
 
 [tool.setuptools.package-data]
 pl1 = ["static/*", "IssHost.cs"]

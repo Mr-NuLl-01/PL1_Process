@@ -646,7 +646,7 @@ class Workspace:
             if cfg.engine != "native":
                 engines.ENGINES[cfg.engine].adapter().validate(work,cfg)
             self._job_id += 1
-            include = data.get("include_candidates",False)
+            include = False
             if type(include) is not bool:
                 raise ValueError("候选开关应为布尔值")
             job = self.job = Job(self._job_id, work.height * work.width, cfg.dump())
@@ -733,9 +733,11 @@ class Workspace:
                    and data.get("trace_source") != "map" else None)
             return paper.export(work, run, data, key, arr, folder, prefix, cfg, engine_dir=engine_dir)
         if fmt in ("tif", "csv"):
-            tag = "_norm" if view.get("normalized") else ""
+            numeric_normalized = data.get("numeric_normalized", False) is True
+            tag = "_norm" if numeric_normalized else ""
             path = folder / f"{prefix}{key}{tag}.{fmt}"
-            return mapped_file(work, path, key, arr, view, candidate_policy=policy, bad_mask=bad_mask)
+            return mapped_file(work, path, key, arr, {**view,"normalized":numeric_normalized},
+                               candidate_policy=policy, bad_mask=bad_mask)
         if fmt in ("png", "svg", "figure_pair"):
             return _figure(work, folder, prefix, key, arr, fmt, view, data.get("figure"), candidate_policy=policy, bad_mask=bad_mask)
         if fmt in ("hist", "hist_png", "hist_svg"):

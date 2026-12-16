@@ -84,7 +84,7 @@
             <button type="button" data-value="3">三指数</button>
           </div>
           <div id="order-options" hidden>
-            <select id="model-choice" aria-label="指数阶数策略" title="择优时在完全相同的时间道和背景设置下比较有效候选；固定阶数不会降阶。">
+            <select id="model-choice" aria-label="指数阶数策略" title="择优时在完全相同的时间道和背景设置下比较有数值结果的候选；固定阶数不会降阶。">
               <option value="bic">实验性 · 同窗择优</option>
               <option value="strict">固定阶数 · 不降阶</option>
             </select>
@@ -135,8 +135,8 @@
           <summary>寻峰与跟峰 <i data-icon="down"></i></summary>
           <select id="gate-mode" aria-label="拟合区间模式">
             <option value="manual">手动 · 共用区间</option>
-            <option value="local_after">逐点峰后 · 跳过一组</option>
-            <option value="local_aligned">逐点峰后 · 按整组</option>
+            <option value="local_after">逐点原始最高道后 · 跳过一组</option>
+            <option value="local_aligned">逐点原始最高道后 · 按整组</option>
             <option value="local_peak">逐点峰道 · 从峰起</option>
             <option value="shared">全图峰后 · 共用起点</option>
             <optgroup label="独立寻峰 · 下方可设偏移">
@@ -214,13 +214,13 @@
       </div>
     </div>
     <div id="compare-status" class="compare-line" hidden><span></span><button class="text-btn" id="clear-reference">清除对照</button></div>
-    <div id="candidate-controls" hidden>
+    <div id="candidate-controls" hidden style="display:none">
       <div class="mark-tools">
         <button type="button" id="mark-poor" aria-pressed="false" title="用单色标出拟合不良点，保留原来的数值和直方图">标出拟合不良点</button>
         <input type="color" id="bad-color" value="#ff2d87" aria-label="拟合不良点的标记颜色" title="选择标记色">
       </div>
       <label title="仅切换已保存的地图结果，候选不计为有效，不重新拟合">
-        <input id="include-candidates" type="checkbox">包含有限候选
+        <input id="include-candidates" type="checkbox">旧版候选显示（已停用）
       </label>
       <span id="candidate-policy"></span>
       <span id="candidate-counts" role="status"></span>
