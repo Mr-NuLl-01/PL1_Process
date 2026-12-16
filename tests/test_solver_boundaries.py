@@ -19,7 +19,7 @@ def cfg(loss, **changes):
 
 @pytest.mark.parametrize("loss,seeds", [
     ("measured_wls", [31, 35, 41, 47, 53]), ("poisson",[2, 4, 8, 11, 16])])
-def test_noisy_restarts_preserve_every_accepted_row_and_the_objective(loss,seeds):
+def test_noisy_restarts_preserve_every_converged_row_and_the_objective(loss,seeds):
     y=np.array([np.random.default_rng(i).poisson(decay()) for i in seeds+[17,18,19,20,21]])
     c=cfg(loss)
     original=fit._solve_batch
@@ -31,10 +31,11 @@ def test_noisy_restarts_preserve_every_accepted_row_and_the_objective(loss,seeds
     with patch.object(fit,'_solve_batch',side_effect=without_restart):
         before=fit.fit_map(y,c).maps
     m=fit.fit_map(y,c).maps
-    fixed=np.flatnonzero((~before["valid"]) & m["valid"])
+    assert before["valid"].all() and m["valid"].all()
+    fixed=np.flatnonzero((~before["converged"]) & m["converged"])
     assert len(fixed)>=1
     for key in m:
-        np.testing.assert_array_equal(before[key][before["valid"]],m[key][before["valid"]])
+        np.testing.assert_array_equal(before[key][before["converged"]],m[key][before["converged"]])
     for i in fixed:
         q=fit.fit_trace(y[i],c)
         assert q.values["valid"]

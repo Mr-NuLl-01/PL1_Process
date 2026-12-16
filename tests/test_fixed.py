@@ -23,7 +23,9 @@ def mixture(k=3, n=301, bg=1.5):
     dict(amp_init=(3., None), amp_max=3.), dict(amp_init=(3., None), amp_min=4.),
     dict(amp_min=-1.), dict(amp_min=2., amp_max=2.), dict(amp_max=np.inf),
     dict(amp_init=(10., None), model_choice="bic"), dict(amp_min=1., export_axis=True),
-    dict(tau_init=(.05, None), rebin=4),
+    dict(tau_init=(.05, None), rebin=4, bounds_policy="legacy"),
+    dict(tau_init=(.04, None), rebin=4, bounds_policy="wide"),
+    dict(bounds_policy="unknown"), dict(min_counts=False), dict(min_counts=np.nan),
 ])
 def test_invalid_inputs_are_never_clipped_or_ignored(option):
     c = fit.FitConfig(.1, components=2, **option)
@@ -56,7 +58,9 @@ def test_free_initial_values_are_real_starts_and_stay_in_row_order(k, loss):
     limited = replace(c, max_iter=1)
     early = fit.fit_trace(y, limited)
     exact = fit.fit_trace(y, replace(limited, amp_init=tuple(amp), tau_init=tuple(tau)))
-    assert not early.values["valid"] and early.values["status"] == 6
+    assert early.values["valid"] and early.values["status"] == 6
+    assert not early.values["converged"] and np.isfinite(early.fitted).all()
+    np.testing.assert_allclose(early.residual, early.observed-early.fitted)
     assert exact.values["valid"] and exact.values["start_count"] == 1
     result = fit.fit_trace(y, c)
     v = result.values
@@ -170,11 +174,17 @@ def test_all_fixed_is_an_evaluation_and_only_background_can_be_free(loss):
 def test_bounds_and_collapse_do_not_fabricate_a_lower_order(loss):
     y, _, _ = mixture(2)
     cfg = fit.FitConfig(.1, components=2, rebin=3, loss=loss, background=1.5)
-    for kwargs, status in [(dict(amp_max=80.), 4), (dict(tau_init=(400., None)), 4),
+    for kwargs, status in [(dict(amp_max=80.), 4),
                            (dict(tau_init=(2., 2.), tau_fix=(True, True)), 5)]:
         p = fit.fit_trace(y, replace(cfg, **kwargs))
-        assert p.values["status"] == status and p.values["used_components"] == 0
-        assert not p.values["valid"] and np.isnan(p.fitted).all()
+        assert p.values["status"] == status and p.values["used_components"] == 2
+        assert p.values["valid"] and np.isfinite(p.fitted).all()
+        assert np.isfinite(p.values["tau_2"])
+    # 400 ns is outside legacy [..,301] but inside wide [..,602].
+    for policy, value in (("legacy",400.), ("wide",800.)):
+        skipped = fit.fit_trace(y, replace(cfg, bounds_policy=policy, tau_init=(value, None)))
+        assert skipped.values["status"] == 4 and skipped.values["used_components"] == 0
+        assert not skipped.values["valid"] and np.isnan(skipped.fitted).all()
 
 
 def test_automatic_gate_preserves_manual_rows_on_live_and_replayed_map():
@@ -215,7 +225,7 @@ def test_small_gate_counts_only_free_parameters():
 
 
 @pytest.mark.parametrize("width,tau", [(8, 1.2), (64, 2.)])
-def test_single_partial_group_replays_observations_but_keeps_decay_screen(width, tau):
+def test_single_partial_group_replays_observations_and_fixed_model(width, tau):
     from pl1.analysis import Analysis, make_settings
     from pl1.reader import Dataset
     n = 256
@@ -227,11 +237,13 @@ def test_single_partial_group_replays_observations_but_keeps_decay_screen(width,
         gate_mode="raw_peak", backend="cpu", rebin=width, background=0.,
         tau_init=[tau], tau_fix=[True], amp_init=[600.], amp_fix=[True]))
     run = work.run(settings)
-    assert run.result.maps["status"].tolist() == [[0, 3]]
+    assert run.result.maps["status"].tolist() == [[0, 4 if width == 64 else 0]]
     point = work.map_point(dict(x=1, y=0), run)
-    assert point["obs"] == [65535.] and point["model"] == [None]
+    assert point["obs"] == [65535.] and point["model"] == [pytest.approx(600.)]
     assert point["values"]["counts"] == 65535.
-    assert not point["values"]["converged"] and not point["values"]["valid"]
+    assert not point["values"]["converged"] and point["values"]["valid"]
+    assert point["values"]["tau_1"] == tau and point["values"]["evaluation_only"]
+    assert not run.result.maps["last_iteration_mask"].any()
 
 
 @pytest.mark.skipif(not fit.cuda_status()[0], reason="real CuPy CUDA device required")

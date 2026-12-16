@@ -24,7 +24,7 @@ STATUS = {
     3: "窗口中未检测到显著衰减",
     4: "寿命或振幅达到拟合边界",
     5: "分量不可分辨",
-    6: "达到迭代上限，未收敛",
+    6: "迭代未收敛或目标函数非有限",
     7: "数值求解失败",
     8: "暗窗明显不平坦，可能仍有信号",
     9: "未定位可靠峰或峰后区间太短",
@@ -34,7 +34,7 @@ STATUS = {
 
 # Advisory only. None of these flags changes status, validity, BIC or the fit.
 WARNING_FLAGS = {
-    1: "寿命局部相对标准误 ≥ 50%",
+    1: "寿命局部相对标准误 ≥ 50% 或信息矩阵非有限",
     2: "慢寿命与背景的局部相关系数绝对值 ≥ 0.95",
     4: "近优初值解与所选解的寿命比相差至少 1.25 倍",
     8: "前两名 BIC 相差不到 2",
@@ -56,13 +56,13 @@ def categories(key):
     if key == "candidate_included":
         return {0: "未纳入", 1: "已纳入异常候选"}
     if key == "last_iteration_mask":
-        return {0: "非末次迭代候选", 1: "未收敛·末次迭代"}
+        return {0: "非未收敛末次迭代", 1: "未收敛·末次迭代"}
     if key == "converged":
         return {0: "未收敛或未求解", 1: "数值收敛"}
     if key == "evaluation_only":
         return {0: "拟合或未求解", 1: "全固定模型评估"}
     if key == "reliability":
-        return {0: "无有效解", 1: "有诊断警告", 2: "未触发诊断警告"}
+        return {0: "无数值返回", 1: "有诊断警告", 2: "未触发诊断警告"}
     return None
 
 
@@ -146,6 +146,11 @@ class FitConfig:
 
 def validate_parameters(cfg: FitConfig):
     """Validate starts, fixed rows and limits independently of data selection."""
+    if cfg.bounds_policy not in ("legacy", "wide"):
+        raise ValueError("寿命范围策略无效")
+    if (not isinstance(cfg.min_counts, Real) or isinstance(cfg.min_counts, bool)
+            or not isfinite(cfg.min_counts) or cfg.min_counts < 0):
+        raise ValueError("光子阈值须为非负有限数")
     constraints.validate(cfg)
 
 
@@ -235,9 +240,8 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         raise ValueError(f"拟合窗口应符合 0 ≤ 起点 < 终点 ≤ {n_bins}（不含终点）")
     n = stop - cfg.start
     validate_parameters(cfg)
-    # A late gate with all parameters held may contain a single partial
-    # group. Return it for replay and the ordinary decay screen. It cannot
-    # show a significant shift, so no optimization is attempted there.
+    # A fully specified model is evaluated even on a single partial group.
+    # No free parameter is estimated from that observation.
     single_fixed = cfg.free_parameters == 0 and n <= cfg.rebin
     if cfg.rebin < 1 or (cfg.rebin > n and not single_fixed) or cfg.max_iter < 1:
         raise ValueError("指数个数须为 1–3，时间合并宽度和最大迭代数须为正整数且合并宽度不可超过窗口")
@@ -255,14 +259,9 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
     if (not isinstance(cfg.dt_ns, Real) or isinstance(cfg.dt_ns, bool)
             or not isfinite(cfg.dt_ns) or cfg.dt_ns <= 0):
         raise ValueError("原始时间分辨率必须为正数（ns/道）")
-    if not isfinite(cfg.min_counts) or cfg.min_counts < 0:
-        raise ValueError("光子阈值须为非负有限数")
     validate_background(cfg, n_bins)
-    if cfg.bounds_policy not in ("legacy","wide"):
-        raise ValueError("寿命范围策略无效")
     lo, hi = cfg.minimum_tau, cfg.maximum_tau(n)
-    # The derived upper limit can even fall below the default lower
-    # limit for this rejected single group. Preserve both native limits.
+    # A derived search range is not a restriction on a fully fixed model.
     empty_range = single_fixed and cfg.tau_max_ns is None
     if (any(not isinstance(t, Real) or isinstance(t, bool) for t in (lo, hi))
             or not (lo > 0 and hi > 0 and isfinite(hi) and isfinite(cfg.dt_ns * n / lo))
@@ -500,7 +499,11 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False, polish=F
         held = xp.asarray(np.pad(mask, (0, dim-2*k)))
         amin, amax = constraints.amplitude_bounds(cfg)
         low[:k], high[:k] = np.log(float(amin)), np.log(float(amax))
-    theta = xp.clip(xp.asarray(seed[:, :dim]), low, high)
+    # Do not clip a fully specified evaluation to a window-dependent
+    # search box. Explicit limits have already been checked by validate().
+    theta = xp.asarray(seed[:, :dim])
+    if cfg.free_parameters:
+        theta = xp.clip(theta, low, high)
     total = y.sum(1)
     sat = (y * xp.log(xp.maximum(y, 1.e-150))).sum(1) - total
     diag = xp.eye(dim)[None, :, :]
@@ -903,7 +906,7 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     pars = np.exp(result[:, :p])
     dev = result[:, -1 if cfg.loss == "measured_wls" else p]
     done = result[:, p + 1].astype(bool)
-    info = result[:, p+2:p+2+p*p].reshape(-1, p, p)
+    info = result[:, p+2:p+2+p*p].reshape(-1, p, p).copy()
     finite = np.isfinite(pars).all(1)
     has_objective = np.isfinite(dev) & np.isfinite(result[:, p])
     good_info = np.isfinite(info).all(axis=(1, 2))
@@ -921,6 +924,9 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     eigen, vec = np.linalg.eigh(norm)
     invdiag = np.sum(vec**2 / np.maximum(eigen[:, None, :], 1.e-14), axis=-1)
     se_log = np.sqrt(invdiag) / scale
+    # The identity above is a batch-linear-algebra placeholder only.
+    # It is not a measured covariance or a numerical uncertainty.
+    se_log[~good_info] = np.nan
     if manual:
         se_log[:, locked] = np.nan
     a, tau = pars[:, :k], pars[:, k:2*k]
@@ -929,7 +935,6 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     else:
         bg = np.full(len(result), cfg.background)
     err = tau * se_log[:, k:2*k]
-    err[~good_info] = np.nan
     order = np.argsort(tau, axis=1)
     sorted_tau = np.take_along_axis(tau, order, axis=1)
     if not manual:
@@ -949,7 +954,12 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
     )
     out["status"][indices] = status
     out["converged"][indices] = done & finite & (free > 0)
-    out["info_min_eigen"][indices] = np.where(finite & (free > 0), eigen[:, 0], np.nan)
+    out["info_min_eigen"][indices] = np.where(finite & good_info & (free > 0), eigen[:, 0], np.nan)
+    # The side record explains boundaries and close components. It does
+    # not veto a numerical return or participate in model selection.
+    if candidates is not None:
+        rejected.capture(candidates, indices, cfg, grid, status, done, a, tau, area, bg, dev,
+                         result[:, p], observations-free, np.where(good_info, eigen[:, 0], np.nan))
     keep = finite
     ix = indices[keep]
     out["valid"][ix] = True
@@ -982,11 +992,17 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=Non
         out["tau_export_int"][ix] = mean
         out["origin_decades"][ix] = span
         score = np.einsum("bi,bij->bj", grad/scale[keep, :2*k], vec[keep, :2*k, :])
-        out["tau_export_se"][ix] = np.sqrt(np.sum(score**2/eigen[keep], axis=1))
+        usable_info = good_info[keep] & (eigen[keep, 0] > 0)
+        out["tau_export_se"][ix[usable_info]] = np.sqrt(
+            np.sum(score[usable_info]**2/eigen[keep][usable_info], axis=1))
     a, tau, err = a[keep], tau[keep], err[keep]
     fraction = area[keep] / area[keep].sum(axis=1, keepdims=True)
     if not manual or sum(cfg.tau_fix) < k:
-        out["max_relative_se"][ix] = np.nanmax(err/tau, axis=1) if manual else (err/tau).max(1)
+        if manual:
+            free_tau = ~np.asarray(cfg.tau_fix or (False,)*k)
+            out["max_relative_se"][ix] = (err[:, free_tau]/tau[:, free_tau]).max(1)
+        else:
+            out["max_relative_se"][ix] = (err/tau).max(1)
     flags = (((out["max_relative_se"][ix] >= .5) | ~good_info[keep]).astype(np.int16)
              | 2 * (np.abs(out["slow_bg_corr"][ix]) >= .95)
              | 4 * (out["start_spread"][ix] >= stability.LOG_SPREAD_WARNING)
@@ -1037,7 +1053,7 @@ def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference, *, candidates=No
         _record(values, indices, result, spec, control, candidates=refused)
 
     k = cfg.components
-    if cfg.manual_parameters and any(t is not None and t >= grid.hi for t in cfg.tau_init):
+    if cfg.manual_parameters and cfg.free_parameters and any(t is not None and t >= grid.hi for t in cfg.tau_init):
         # An automatic start can shorten the default lifetime range for
         # just one subset of a map. Never silently clip its manual seeds.
         out["status"][rows] = 4

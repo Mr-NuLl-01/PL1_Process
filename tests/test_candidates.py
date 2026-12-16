@@ -1,4 +1,4 @@
-"""Rejected candidates are separate diagnostics, never accepted replacements."""
+"""A side diagnostic must not suppress, duplicate or replace the numerical result."""
 from dataclasses import replace
 import json
 
@@ -21,7 +21,7 @@ def test_diagnostic_categories_remain_binary(key):
 @pytest.mark.parametrize("loss", ["poisson", "measured_wls"])
 @pytest.mark.parametrize("bounds,bit", [(dict(tau_min_ns=6.), 1), (dict(tau_max_ns=2.), 2),
                                        (dict(amp_min=140.), 4), (dict(amp_max=50.), 8)])
-def test_explicit_candidate_replay_preserves_invalid_estimates_and_short_group(loss, bounds, bit):
+def test_diagnostic_replay_matches_returned_estimates_and_short_group(loss, bounds, bit):
     y = decay(405)
     cfg = fit.FitConfig(.1, start=3, stop=399, rebin=7, background=.12, loss=loss, **bounds)
     result = fit.fit_map(y, cfg)
@@ -32,10 +32,12 @@ def test_explicit_candidate_replay_preserves_invalid_estimates_and_short_group(l
     assert not any("se_" in k or k.endswith("_se") for k in result.candidates)
     json.dumps(point, allow_nan=False)
     official = fit.fit_trace(y, cfg)
-    assert not official.values["valid"] and official.values["status"] == 4
-    assert np.isnan(official.fitted).all() and np.isnan(official.values["tau_1"])
-    assert np.isnan(result.maps["tau_int"]) and np.isnan(result.maps["quality"])
+    assert official.values["valid"] and official.values["status"] == 4
+    assert np.isfinite(official.fitted).all() and official.values["tau_1"] == point["tau_1"]
+    assert result.maps["tau_int"] == pytest.approx(point["tau_int"])
+    assert result.maps["quality"] == point["quality"]
     replay = fit.replay_candidate(y, cfg, point)
+    np.testing.assert_allclose(official.fitted, replay.fitted)
     native, groups, model = fit.candidate_components(len(y), cfg, point)
     x = np.arange(396)*.1
     prediction = point["amp_1"] * np.exp(-x/point["tau_1"])
@@ -54,7 +56,7 @@ def test_explicit_candidate_replay_preserves_invalid_estimates_and_short_group(l
         assert point["wls_reduced"] == pytest.approx(wls/(len(obs)-2))
     else:
         assert "wls_reduced" not in point
-    assert np.isnan(result.maps["amp_1"]) and not result.maps["valid"]
+    assert result.maps["amp_1"] == point["amp_1"] and result.maps["valid"]
 
 
 def test_unfinished_bound_exposes_last_iterate_without_changing_status():
@@ -65,8 +67,8 @@ def test_unfinished_bound_exposes_last_iterate_without_changing_status():
     assert p["status"] == 4 and p["available"] and not p["converged"]
     assert p["component_flags_1"] == 2 and "未收敛·末次迭代" in p["reasons"]
     assert p["last_iteration"] and not p["evaluation_only"]
-    assert not result.maps["valid"] and not result.maps["converged"]
-    assert np.isnan(result.maps["tau_1"]) and np.isnan(fit.fit_trace(y, cfg).fitted).all()
+    assert result.maps["valid"] and not result.maps["converged"]
+    assert result.maps["tau_1"] == p["tau_1"] and np.isfinite(fit.fit_trace(y, cfg).fitted).all()
     replay = fit.replay_candidate(y, cfg, p)
     expected = p["background"] + p["amp_1"]*np.exp(-np.arange(len(y))*.1/p["tau_1"])
     np.testing.assert_allclose(replay.fitted, expected)
@@ -88,7 +90,8 @@ def test_finite_degenerate_last_iteration_and_nonfinite_input(loss):
     data[1, 150] = np.nan
     result = fit.fit_map(data, cfg)
     assert result.maps["status"].tolist() == [5, 2]
-    assert not result.maps["valid"].any() and not result.maps["used_components"].any()
+    assert result.maps["valid"].tolist() == [True, False]
+    assert result.maps["used_components"].tolist() == [2,0]
     assert result.candidates["last_iteration"].tolist() == [True, False]
     p = fit.candidate_point(result.candidates, 0)
     assert p["available"] and not p["converged"] and p["pairs"] == [[1, 2]]
@@ -101,8 +104,8 @@ def test_rejection_without_solve_and_ordinary_failures_have_no_candidate():
     y = decay()
     cfg = fit.FitConfig(.1)
     for counts, control, expected in [
-        (y, cfg, 0), (y*0, cfg, 1), (y-10., cfg, 2), (y*0+5, cfg, 3),
-        (y, replace(cfg, tau_init=(450.,)), 4), (y, replace(cfg, max_iter=1), 6),
+        (y, cfg, 0), (y*0, cfg, 1), (y-10., cfg, 2), (y*0+5, cfg, 0),
+        (y, replace(cfg, tau_init=(900.,)), 4), (y, replace(cfg, max_iter=1), 6),
     ]:
         result = fit.fit_map(counts, control)
         assert result.maps["status"] == expected
@@ -127,7 +130,8 @@ def test_manual_row_identity_and_concurrent_pair_and_area_reasons():
         assert p[f"tau_{i}"] == taus[i-1] and p[f"amp_{i}"] == amps[i-1]
         assert p[f"window_fraction_{i}"] == pytest.approx(signal[i-1].sum()/signal.sum())
     np.testing.assert_allclose(fit.candidate_components(len(y), cfg, p)[0], signal)
-    assert result.maps["used_components"] == 0 and np.isnan(result.maps["tau_1"])
+    assert result.maps["used_components"] == 3 and result.maps["valid"]
+    np.testing.assert_array_equal([result.maps[f"tau_{j}"] for j in (1,2,3)], taus)
 
 
 def test_information_matrix_alone_never_blames_individual_components():
@@ -157,12 +161,18 @@ def test_bic_never_assigns_a_lower_order_to_a_rejected_candidate():
     assert all(x.shape == (1, 3) for x in result.candidates.values())
     assert fit.candidate_point(result.candidates, (0, 0)) is None
     assert fit.candidate_point(result.candidates, (0, 2)) is None
-    p = fit.candidate_point(result.candidates, (0, 1))
+    # The selected BIC result must not borrow a rejected higher order's
+    # parameter or side record. Inspect the requested two-term fit explicitly.
+    assert fit.candidate_point(result.candidates, (0,1)) is None
+    strict = fit.fit_map(y, replace(limited, model_choice="strict"))
+    p = fit.candidate_point(strict.candidates)
     assert p["components"] == 2 and p["status"] == 4 and p["available"]
     assert p["component_flags_1"] == p["component_flags_2"] == 34
     assert p["ill_conditioned"] and p["pairs"] == [[1, 2]]
-    assert result.maps["used_components"][0, 1] == 0
-    assert np.isnan(result.maps["tau_int"][0, 1])
+    assert result.maps["used_components"][0, 1] == 1
+    assert result.maps["bic_1"][0,1] < result.maps["bic_2"][0,1]
+    assert result.maps["tau_int"][0, 1] == pytest.approx(1.5)
+    assert np.isnan(result.maps["tau_2"][0,1]) and np.isfinite(strict.maps["tau_2"])
     with pytest.raises(ValueError):
         fit.replay_candidate(y, replace(limited, components=1), p)
     with pytest.raises(ValueError):
@@ -194,9 +204,10 @@ def test_independent_peak_buckets_and_explicit_display_mask():
     run = work.run(cfg)
     base = run.result.maps
     assert base["status"].tolist() == [[4, 0, 1]]
-    assert base["candidate_mask"].tolist() == [[True, False, False]]
+    assert not base["candidate_mask"].any()
+    np.testing.assert_array_equal(base["valid"], [[True, True, False]])
     displayed = run.with_candidates(True)
-    assert np.isnan(base["tau_1"][0, 0]) and displayed.result.maps["tau_1"][0, 0] == 1.5
+    assert displayed is run and base["tau_1"][0, 0] == pytest.approx(1.5)
     assert np.isnan(displayed.result.maps["tau_1"][0, 2])
     for name in ("status", "valid", "reliability", "tau_se_1"):
         np.testing.assert_array_equal(displayed.result.maps[name], base[name])

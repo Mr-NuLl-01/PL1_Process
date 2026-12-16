@@ -12,7 +12,7 @@ MODES = ("local_after", "local_aligned", "local_peak", "shared", "manual") + IND
 
 
 def automatic_start(peak, rebin, mode):
-    """Anchor after a supported native maximum, never after a fitted one.
+    """Anchor relative to the selected native maximum, never after a fitted one.
 
     local_after preserves the peak's phase. local_aligned instead drops
     its containing group on the absolute ADC grid. Works on arrays or ints.
@@ -21,6 +21,17 @@ def automatic_start(peak, rebin, mode):
     if mode == "local_aligned":
         return (peak // rebin + 1) * rebin
     return peak + (0 if mode == "local_peak" else rebin)
+
+
+def measured_peak(histograms, active, *, stop=None):
+    """First measured maximum in the selected native bins; -1 if empty."""
+    lo, hi = active
+    if stop is not None:
+        hi = min(hi, stop)
+    if hi <= lo:
+        return np.full(histograms.shape[:-1], -1, dtype=np.int64)
+    values = histograms[..., lo:hi]
+    return np.where(values.max(-1) > 0, lo+values.argmax(-1), -1)
 
 
 def supported_peak(histograms, active, cancel=None, *, stop=None):
@@ -151,9 +162,7 @@ def _solve(data, cfg, mode, active, global_peak, progress, cancel, override, off
     elif mode == "shared":
         peaks = np.full(n, global_peak, dtype=np.int64)
     else:
-        lo, hi = active[0], min(active[1], cfg.stop)
-        signal = data[..., lo:hi]
-        peaks = np.where(signal.max(-1)>0, lo+signal.argmax(-1), -1).reshape(-1)
+        peaks = measured_peak(data, active, stop=cfg.stop).reshape(-1)
     starts = peaks + offset if override is not None else automatic_start(peaks, cfg.rebin, mode)
     # A failed detection or late peak must not jump to the beginning of
     # acquisition. Only manual mode can select an arbitrary interval.

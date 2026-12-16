@@ -101,14 +101,17 @@ def test_disjoint_reference_and_padding(a,b,fixed):
             config(work, gate_mode="manual", **bad)
 
 
-def test_reference_rejects_drift_but_not_empty_counts():
+def test_reference_reports_drift_without_discarding_the_fit():
     y = np.rint(pulse(121, 300))
     cfg = fit.FitConfig(.1, start=125, stop=800, background_start=800, background_stop=1000)
     y[800:1000] = 0
     ok = fit.fit_trace(y, cfg)
     assert ok.values["valid"] and ok.values["background"] == 0
     y[800:840] = 6
-    assert fit.fit_trace(y, cfg).values["status"] == 8
+    fit_with_drift = fit.fit_trace(y, cfg)
+    assert fit_with_drift.values["reference_drift"]
+    assert fit_with_drift.values["valid"] and np.isfinite(fit_with_drift.fitted).all()
+    np.testing.assert_array_equal(fit_with_drift.observed, y[cfg.start:cfg.stop])
 
 
 def test_low_counts_must_not_seed_a_spurious_narrow_spike():
@@ -131,13 +134,16 @@ def test_short_pulse_on_bright_flat_background_survives_screen(fixed):
     assert m["valid"][1] and m["valid"].sum() >= 124
     assert .35 < np.nanmedian(m["tau_1"]) < .45
     flat = np.full((2, 1024), 10.)
-    assert np.all(fit.fit_map(flat, fit.FitConfig(.1, background=fixed)).maps["status"] == 3)
+    flat_maps = fit.fit_map(flat, fit.FitConfig(.1, background=fixed)).maps
+    assert flat_maps["valid"].all() and np.isfinite(flat_maps["tau_1"]).all()
+    np.testing.assert_array_equal(flat_maps["counts"], flat.sum(-1))
 
 
 def test_local_peak_vs_global_summed_roi_and_snapshot():
     work = moving()
     point = {"x":1, "y":0}
-    s = config(work)
+    assert config(work).gate_mode == "manual"
+    s = config(work, gate_mode="local_after")
     assert s.gate_mode == "local_after"
     assert work.peak == 123
     result = work.point(point, s)
@@ -174,13 +180,15 @@ def test_peak_search_is_robust_but_fitting_keeps_hot_bin():
     y = np.rint(pulse(140, 50))
     y[777] = 1200
     work = fixture([y])
-    a = work.point(dict(x=0,y=0), config(work))
+    a = work.point(dict(x=0,y=0), config(work, gate_mode="pulse"))
     assert a["gate_check"]["measured_max"] == 777
-    assert abs(a["gate_check"]["local_peak"]-140) <= 1
+    assert a["gate_check"]["local_peak"] == 777
+    assert abs(a["gate_check"]["pulse_peak"]-140) <= 1
+    assert a["settings"]["start"] == a["gate_check"]["pulse_peak"]
     assert sum(a["obs"]) == sum(a["raw"][a["settings"]["start"]:])
     assert max(a["obs"]) >= 1200
     b = fixture([np.rint(pulse(140, 50)+pulse(777, 90))])
-    choice = b.point(dict(x=0,y=0), config(b, stop=525))
+    choice = b.point(dict(x=0,y=0), config(b, gate_mode="local_after", stop=525))
     assert choice["gate_check"]["local_peak"] == 140
     assert choice["gate_check"]["measured_max"] == 140
     assert choice["settings"]["start"] == 144
@@ -190,7 +198,7 @@ def test_peak_search_is_robust_but_fitting_keeps_hot_bin():
                                       (np.zeros(1024), 1), (np.ones(1024), 9)])
 def test_no_accidental_wrap_to_start(y,status):
     work = fixture([y])
-    run = work.run(config(work))
+    run = work.run(config(work, gate_mode="pulse"))
     point = work.map_point(dict(x=0,y=0), run)
     assert point["values"]["status"] == status
     assert point["gate_check"]["start"] is None
@@ -200,10 +208,10 @@ def test_no_accidental_wrap_to_start(y,status):
 
 def test_per_pixel_reference_overlap_preserves_valid_regions_and_export(tmp_path):
     work = moving()
-    cfg = config(work, background_start=130, background_stop=139)
+    cfg = config(work, gate_mode="local_after", background_start=130, background_stop=139)
     run = work.run(cfg)
     assert run.result.maps["status"][0, 0] == 10
-    cfg = config(work, background_start=892, background_stop=1024, stop=889)
+    cfg = config(work, gate_mode="local_after", background_start=892, background_stop=1024, stop=889)
     run = work.run(cfg)
     t = work.map_point(dict(x=1,y=0), run)
     assert t["values"]["valid"] and t["background_check"]["reference"]["stop"] == 1024

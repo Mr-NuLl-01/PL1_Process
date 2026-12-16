@@ -96,8 +96,12 @@ def test_rejections_and_cancel_propagate_to_each_candidate():
     arr = np.array([[0.]*100, [1.]*100, [1.]*99 + [-1.]])
     v = fit.fit_map(arr, cfg).maps
     for key in ["status", "status_1", "status_2", "requested_status"]:
-        np.testing.assert_array_equal(v[key], [1, 3, 2])
-    assert not v["used_components"].any() and np.isnan(v["bic_3"]).all()
+        np.testing.assert_array_equal(v[key][[0,2]], [1, 2])
+    np.testing.assert_array_equal(v["valid"], [False,True,False])
+    np.testing.assert_array_equal(v["used_components"], [0,1,0])
+    for order in (1,2,3):
+        np.testing.assert_array_equal(np.isfinite(v[f"bic_{order}"]), v["valid"])
+    assert v["bic"][1] == min(v[f"bic_{order}"][1] for order in (1,2,3))
     with pytest.raises(fit.FitCancelled):
         fit.fit_map(signal(3), cfg, cancel=lambda: True)
     with pytest.raises(ValueError, match="strict"):

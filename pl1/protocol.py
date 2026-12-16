@@ -148,7 +148,8 @@ def sensitivity(work: Analysis, point, settings: Settings):
             raise ValueError("独立寻峰未得到可用区间")
         cfg = replace(cfg, start=peak+settings.peak_offset)
     elif mode != "manual":
-        peak = work.reference_peak(settings) if mode == "shared" else local["peak"]
+        peak = (work.reference_peak(settings) if mode == "shared" else
+                int(gating.measured_peak(raw, work.active, stop=cfg.stop)))
         if peak is None or peak < 0:
             raise ValueError("没有可靠峰。请检查通道、选区和 T₂，再试手动区间。")
         cfg = replace(cfg, start=gating.automatic_start(peak, r, mode))
@@ -251,7 +252,7 @@ def photon_holdout(work, point, settings, seed=2405):
                   amp_init=tuple(v*p if v is not None else None for v in cfg.amp_init),
                   amp_min=cfg.amp_min*p if cfg.amp_min is not None else None,
                   amp_max=cfg.amp_max*p if cfg.amp_max is not None else None)
-    reference = int(gating.supported_peak(pooled, settings.search(work.active)))
+    reference = int(gating.measured_peak(pooled, settings.search(work.active)))
     result = gating.apply(train, cfg, settings.gate_mode, work.active, reference, settings=settings)
     values = {k: v.item() for k, v in result.maps.items()}
     row = dict(valid=bool(values["valid"]), seed=seed, train_fraction=p,

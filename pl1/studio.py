@@ -23,17 +23,25 @@ def _identity(work):
                 counts_sha256=h.hexdigest())
 
 
-def _map_digest(run, *, legacy=False):
+def _map_digest(run, *, legacy=False, original_291=False):
+    # Original 2.9.1 never populated side diagnostics or last-iteration
+    # masks. Only their original empty representation is reconstructed,
+    # only for old snapshots. All fitted numeric maps remain in the hash.
+    missing = fit.empty_candidates(1, run.settings.fit) if original_291 else {}
     h = hashlib.sha256()
     for k, v in sorted(run.result.maps.items()):
         if legacy and k in ("candidate_mask", "candidate_included", "last_iteration_mask"):
             continue
         h.update(k.encode())
+        if original_291 and k == "last_iteration_mask":
+            v = np.zeros_like(v)
         h.update(np.ascontiguousarray(v).view("u1"))
     if not legacy:
         h.update(bytes([run.include_candidates]))
         for k, v in sorted(run.result.candidates.items()):
             h.update(b"candidate/"+k.encode())
+            if k in missing:
+                v = np.full_like(v, missing[k][0])
             h.update(np.ascontiguousarray(v).view("u1"))
     if run.engine_data:
         h.update(json.dumps(run.engine_data["metadata"],sort_keys=True,allow_nan=False,
@@ -50,6 +58,7 @@ def snapshot(work, settings, point, run=None, layer=None, *, trace_source="live"
     if trace_source not in ("live","map") or (trace_source=="map" and (not run or point.get("roi"))):
         raise ValueError("无法保存该曲线来源")
     return _safe(dict(format="PL1.Workspace/4", version=__version__, source=_identity(work),
+                      diagnostic_revision=2,
                       include_candidates=run.include_candidates if run else False,
                       trace_source=trace_source, display=display or {},
                       point={k: point[k] for k in ("x", "y", "roi") if k in point},
@@ -67,6 +76,11 @@ def restore(work, record, *, engine_dir=None):
     expected = ("2.8.0.dev0" if legacy else
                 "2.8.1.dev0" if record["format"]=="PL1.Workspace/3" else __version__)
     version_ok = record.get("version") == expected
+    if record["format"] == "PL1.Workspace/4":
+        if "diagnostic_revision" in record and record["diagnostic_revision"] != 2:
+            raise ValueError("未知的工作区诊断版本")
+        if record.get("include_candidates") is not False:
+            raise ValueError("当前版本工作区不支持更换旧候选开关")
     if not version_ok or record.get("source") != _identity(work):
         raise ValueError("版本、帧、通道、采集区或原始计数不符。请先打开原数据并选择相同帧。")
     live = load_recipe(work, record["live"], backend=record["backend"])
@@ -80,7 +94,11 @@ def restore(work, record, *, engine_dir=None):
         if not legacy:
             run = run.with_candidates(record["include_candidates"])
         if _map_digest(run, legacy=legacy) != record["map_digest"]:
-            raise ValueError("重算结果与保存记录不同，请检查代码版本和实际后端。原工作区未替换。")
+            unpatched = (record["format"] == "PL1.Workspace/4"
+                         and record["version"] == "2.9.1"
+                         and "diagnostic_revision" not in record and cfg.engine == "native")
+            if not unpatched or _map_digest(run, original_291=True) != record["map_digest"]:
+                raise ValueError("重算结果与保存记录不同，请检查代码版本和实际后端。原工作区未替换。")
     source = record.get("trace_source", "live")
     if source not in ("live", "map") or (source=="map" and (not run or point.get("roi"))):
         raise ValueError("保存的曲线来源无效")

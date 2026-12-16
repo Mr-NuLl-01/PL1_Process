@@ -91,14 +91,16 @@ def test_convergence_is_distinct_from_validity_and_reliability():
     maps = fit.fit_map(np.stack([y, y*0]), cfg).maps
     np.testing.assert_array_equal(maps["converged"], [True, False])
     np.testing.assert_array_equal(maps["status"], [4, 1])
-    assert not maps["valid"].any() and not maps["reliability"].any()
-    assert maps["start_count"][1] == 0 and np.isnan(maps["tau_int"]).all()
+    np.testing.assert_array_equal(maps["valid"], [True, False])
+    np.testing.assert_array_equal(maps["reliability"], [1, 0])
+    assert maps["tau_int"][0] == pytest.approx(1.5)
+    assert maps["start_count"][1] == 0 and np.isnan(maps["tau_int"][1])
     ok = fit.fit_trace(y, replace(cfg, tau_max_ns=12.)).values
     assert ok["valid"] and ok["reliability"] == 2 and ok["warning_flags"] == 0
 
 
 @pytest.mark.parametrize("loss", ["poisson", "measured_wls"])
-def test_converged_but_nearly_singular_mixture_stays_masked(loss):
+def test_converged_but_nearly_singular_mixture_stays_visible(loss):
     t = np.arange(240)*.1
     amp = np.array([89.73643083, 125.89773411, 66.7667853])
     tau = np.array([2.45161053, 2.60615745, 4.49534114])
@@ -108,8 +110,10 @@ def test_converged_but_nearly_singular_mixture_stays_masked(loss):
     point = fit.fit_trace(y, cfg)
     v = point.values
     assert v["converged"] and v["info_min_eigen"] < 1.e-11
-    assert v["status"] == 5 and not v["valid"] and v["reliability"] == 0
-    assert np.isnan(v["window_fraction_1"]) and np.isnan(point.fitted).all()
+    assert v["status"] == 5 and v["valid"] and v["reliability"] == 1
+    assert sum(v[f"window_fraction_{i}"] for i in range(1,4)) == pytest.approx(1.)
+    np.testing.assert_allclose(point.observed, np.add.reduceat(y, np.arange(0, len(y), 3)))
+    assert np.isfinite(point.fitted).all()
 
 
 def test_multistart_near_minima_and_same_window_bic_replay():

@@ -101,7 +101,7 @@ def arguments():
     run.add_argument("--max-iter", type=int)
     run.add_argument("--experimental", action="store_true", help="加算到达时间与窗口相量")
     run.add_argument("--include-candidates", action="store_true",
-                     help="在地图估计值中同时保留可回放的触界和退化候选，valid 和 status 不变")
+                     help="旧版兼容选项，无需开启；有限拟合返回值默认保留")
     run.add_argument("--diagnostics", action="store_true", help="随 --point 输出灵敏度、分组和光子留出")
     run.add_argument("--point", nargs=2, type=int, metavar=("X", "Y"),
                      help="附选中点 TRPL 与残差，坐标从 0 开始")
@@ -159,7 +159,7 @@ def arguments():
     batch.add_argument("--channel", type=int, default=1)
     batch.add_argument("--series", type=int, default=1)
     batch.add_argument("--frames", type=int, nargs="+", help="从 1 开始，默认全部帧")
-    batch.add_argument("--include-candidates", action="store_true", help="显式将可回放异常候选纳入地图")
+    batch.add_argument("--include-candidates", action="store_true", help="旧版兼容选项，无需开启；有限拟合返回值默认保留")
     batch.add_argument("--backend", choices=("cpu", "auto", "cuda"), default="cpu")
     modes.add_parser("doctor", help="检查后端可用性和内置界面资源")
     return p

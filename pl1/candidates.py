@@ -1,6 +1,6 @@
-"""Isolated diagnostics for rejected *requested-order* tail fits.
+"""Side diagnostics for *requested-order* tail fits with status 4 or 5.
 
-Only the original classifier decides which rows qualify for inspection.
+A finite return can carry these flags and remain a normal numerical output.
 Nothing here participates in the search, acceptance or model comparison.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ PAIR_FLAGS = {1: (1, 2), 2: (1, 3), 4: (2, 3)}
 
 
 def empty_candidates(size, cfg):
-    """Flat companion to fit._empty. Zero status means no rejected record."""
+    """Flat companion to fit._empty. Zero status means no side record."""
     fields = ["background", "tau_amp", "tau_int", "quality"]
     if cfg.loss == "measured_wls":
         fields.append("wls_reduced")
@@ -40,7 +40,7 @@ def empty_candidates(size, cfg):
 
 def capture(out, indices, cfg, grid, status, done, a, tau, area, bg, dev,
             objective, dof, min_eigen):
-    """Copy finite, replayable rejected parameters without mutating any input.
+    """Copy finite, replayable flagged parameters without mutating any input.
 
     Component axes already follow the output convention. Keep the same
     per-term comparisons as fit._record, including strict inequalities.
@@ -55,7 +55,7 @@ def capture(out, indices, cfg, grid, status, done, a, tau, area, bg, dev,
     out["components"][rows] = cfg.components
     out["evaluation_only"][rows] = evaluation
     out["converged"][rows] = done[rejected] & (not evaluation)
-    out["ill_conditioned"][rows] = min_eigen[rejected] < 1.e-11
+    out["ill_conditioned"][rows] = (~np.isfinite(min_eigen[rejected]) | (min_eigen[rejected] < 1.e-11))
     a, tau, area = a[rejected], tau[rejected], area[rejected]
     total = area.sum(axis=1, keepdims=True)
     alo, ahi = amplitude_bounds(cfg)
@@ -104,7 +104,7 @@ def capture(out, indices, cfg, grid, status, done, a, tau, area, bg, dev,
 
 
 def candidate_point(candidates, index=()):
-    """Return one JSON-safe rejected record or None, never accepted fields."""
+    """Return one JSON-safe diagnostic record or None."""
     if candidates is None or not candidates["status"][index]:
         return None
     show = bool(candidates["available"][index])
@@ -125,11 +125,11 @@ def candidate_point(candidates, index=()):
             parts[j-1].append(f"寿命与第 {i} 项过于接近")
             reasons.append(f"第 {i}、{j} 项寿命过于接近")
     if point["ill_conditioned"]:
-        reasons.append("整体信息矩阵病态")
+        reasons.append("整体信息矩阵病态或非有限")
     if point["last_iteration"]:
         reasons.append("未收敛·末次迭代")
     if not show:
-        reasons.append("无法安全回放，不显示候选值")
+        reasons.append("附加诊断记录不能独立回放，主结果不受影响")
     point.update(reasons=reasons, component_reasons=parts, pairs=pairs)
     return point
 

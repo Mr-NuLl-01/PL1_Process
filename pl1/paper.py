@@ -181,12 +181,14 @@ def trace_figure(traces, active, s, fmt):
                         ("converted to native bins" if raw.get("comparable") else "no verified conversion"))
             if raw.get("reason") and not raw.get("comparable"):
                 rows.append(str(raw["reason"]))
-        if state["candidate_available"]:
-            c = t["candidate"]
+        if state["candidate_available"] or (state["valid"] and state["engine"] == "native"
+                                               and (state["status"] or state["last_iteration"])):
+            c = t.get("candidate") or {"components": 0}
             termination = ("not converged · last iteration" if state["last_iteration"] else
                            "evaluation only" if state["evaluation_only"] else
                            "converged" if state["converged"] else "not converged")
-            rows.append(f"P{i+1} {tuple(t['center'])}  Rejected candidate · status {state['status']} · {termination}")
+            label = "Returned fit" if state["valid"] else "Rejected candidate"
+            rows.append(f"P{i+1} {tuple(t['center'])}  {label} · status {state['status']} · {termination}")
             causes = []
             for k in range(1, c["components"]+1):
                 flags = int(c.get(f"component_flags_{k}", 0))
@@ -351,11 +353,12 @@ def map_figure(arr, metric, view, opts, s, fmt, pitch, bar_only, *, policy=None,
     left = int(4.85*fs)
     top = int((2.7 if s["title"] and not bar_only else 1.05)*fs)
     notice = ""
-    if policy and not bar_only and (policy["candidate_count"] or policy.get("engine")=="iss"):
-        mode = "included" if policy["include_candidates"] else "excluded"
+    if policy and not bar_only and (policy["candidate_count"] or policy["last_iteration_count"]
+                                    or policy.get("engine")=="iss"):
         name = "ISS Tail Fitting" if policy.get("engine")=="iss" else "PL1 native"
-        notice = (f"{name} · Full map · {policy['valid']} accepted, {policy['candidate_count']} rejected candidates "
-                  f"({mode}), {policy['unavailable_count']} unavailable")
+        notice = f"{name} · Full map · {policy['valid']} returned, {policy['unavailable_count']} unavailable"
+        if policy["candidate_count"]:
+            notice += f", {policy['candidate_count']} legacy candidates"
         if policy["last_iteration_count"]:
             notice += f", {policy['last_iteration_count']} unconverged final iterates"
         notice_y = top

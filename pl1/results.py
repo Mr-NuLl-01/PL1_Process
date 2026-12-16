@@ -108,11 +108,16 @@ def trace_state(trace):
     status = int(values["status"])
     available = not valid and status in (4, 5) and bool(candidate.get("available"))
     state = "valid" if valid else "candidate" if available else "unavailable"
-    return dict(engine=trace["settings"].get("engine", "native"),
+    engine = trace["settings"].get("engine", "native")
+    record = candidate if available else values
+    converged = bool(record.get("converged", False))
+    evaluation = bool(record.get("evaluation_only", False))
+    # ISS exposes its own stop reason, not the native solver iteration state.
+    last = (valid and engine == "native" and not converged and not evaluation)
+    return dict(engine=engine,
                 solution_kind=state, status=status, valid=valid, candidate_available=available,
-                last_iteration=bool(candidate.get("last_iteration", False)),
-                converged=bool(candidate.get("converged", values.get("converged", False))),
-                evaluation_only=bool(candidate.get("evaluation_only", values.get("evaluation_only", False))),
+                last_iteration=last or (available and bool(candidate.get("last_iteration"))),
+                converged=converged, evaluation_only=evaluation,
                 reason=trace["reason"])
 
 
@@ -225,8 +230,8 @@ def write_point_table(path, trace, *, work=None):
                     unit = "ns" if key.endswith("_ns") else "counts/group" if key.endswith("_counts_per_group") else ""
                     out.writerow([key, value, unit, "ISS original order; amplitude origin = first in-window peak group"])
                 else:
-                    out.writerow([key, value, "", "candidate = rejected diagnostic only; no parameter uncertainty"
-                                  if key == "solution_kind" else "fit screening"])
+                    out.writerow([key, value, "", "valid = model returned; diagnostics do not discard finite estimates"
+                                  if key == "solution_kind" else "fit diagnostics"])
         if trace.get("iss") is not None:
             out.writerow(["iss_intensity_res", "see trace.csv", "",
                           "Original IntensityRes, including the reported final group. Separate from PL1 residuals."])
@@ -344,7 +349,7 @@ def _record(analysis, run, arrays, display):
             "candidate_fields": {
                 "candidate_mask": "1 = rejected but replayable. Retains the original status code.",
                 "candidate_included": "1 = included in displayed estimate layers. Does not change valid.",
-                "last_iteration_mask": "1 = unconverged final iterate, rejected, diagnostic use only.",
+                "last_iteration_mask": "1 = native final iterate retained without convergence. Not an exclusion.",
                 "unavailable": "valid=0 and candidate_mask=0. No model estimate.",
                 "converged": "Numerical termination only. Evaluation-only has no optimized parameters.",
                 "component_flags": COMPONENT_FLAGS,
@@ -368,7 +373,7 @@ def _record(analysis, run, arrays, display):
             "selection": ("strict: fixed requested order. bic: compare valid orders 1..K, "
                           "same counts, gate, rebin, dark constraint and spatial support. "
                           "D + p*log(N); N = decay groups plus one disjoint reference total if used. "
-                          "used_components=0 means no accepted model. Diagnostic candidate order is separate. "
+                          "used_components=0 means no model returned. Diagnostic order is separate. "
                           "requested_status is the originally requested highest order. "
                           "bic_gap is the difference between the two best valid criteria."),
             "occupied_stop_policy": ("parameters.occupied_stop=true = explicitly accepted a provisional all-channel zero-tail "
@@ -476,7 +481,8 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
                               "evaluation_only", *candidate_fields(None)])
                 for y,x in zip(*np.nonzero(run.result.candidates["status"])):
                     c = fit.candidate_point(run.result.candidates, (y,x))
-                    out.writerow([x, y, run.settings.engine, maps["status"][y,x], False, c["available"], int(maps["candidate_included"][y,x]),
+                    out.writerow([x, y, run.settings.engine, maps["status"][y,x], maps["valid"][y,x],
+                                  maps["candidate_mask"][y,x], int(maps["candidate_included"][y,x]),
                                   c["converged"], c["last_iteration"], c["evaluation_only"], *candidate_fields(c).values()])
     if comparison:
         metadata["reference_comparison"] = comparison

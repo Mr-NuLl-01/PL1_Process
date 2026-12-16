@@ -52,8 +52,11 @@ def test_static_tiff_keeps_nulls_calibration_and_unsupported_routes(tmp_path):
         with Image.open(w.export(params | {"format":"tif"}, tmp_path)) as tif:
             np.testing.assert_array_equal(np.asarray(tif), a)
         mat = np.loadtxt(w.export(params | {"format":"csv", "view":{"normalized":True}}, tmp_path), delimiter=",")
-        np.testing.assert_array_equal(np.isnan(mat), np.isnan(a))
-        assert [np.nanmin(mat), np.nanmax(mat)] == [0,1]
+        np.testing.assert_array_equal(mat, a)
+        selected = w.export(params | {"format":"csv", "numeric_normalized": True}, tmp_path)
+        norm = np.loadtxt(selected, delimiter=",")
+        np.testing.assert_array_equal(np.isnan(norm), np.isnan(a))
+        np.testing.assert_allclose(norm, (a-np.nanmin(a))/(np.nanmax(a)-np.nanmin(a)))
 
         bundle = w.export(params | {"format":"bundle"}, tmp_path)
         with zipfile.ZipFile(bundle) as z:

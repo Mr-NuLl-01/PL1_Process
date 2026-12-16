@@ -1,4 +1,4 @@
-"""End-to-end export checks using synthetic fits, including rejected last iterates."""
+"""End-to-end export checks using synthetic fits, including retained last iterates."""
 import csv
 import io
 import json
@@ -46,26 +46,27 @@ def csv_rows(contents):
 
 @pytest.mark.parametrize("source",["live","map"])
 @pytest.mark.parametrize("steps",[2,80])
-def test_rejected_trace_and_paper_preserve_model_without_se(desktop,tmp_path,steps,source):
+def test_boundary_trace_and_paper_preserve_model_and_se(desktop,tmp_path,steps,source):
     data=launch(desktop,tau_min_ns=.7,max_iter=steps)
     data["trace_source"]=source
     trace=desktop.point(data)
     c=trace["candidate"]
     assert c["available"] and c["status"]==4 and c["last_iteration"]==(steps==2)
-    assert trace["values"]["tau_se_1"] is None and not trace["values"]["valid"]
+    err = trace["values"]["tau_se_1"]
+    assert np.isfinite(err) and trace["values"]["valid"]
     expected=c["amp_1"]*np.exp(-np.arange(125)*.1/c["tau_1"])+3.
     with zipfile.ZipFile(desktop.export(dict(data,format="trace_bundle"),tmp_path)) as archive:
         details=json.loads(archive.read("trace.json"))
-        assert details["candidate"]==c and details["solution_kind"]=="candidate"
-        assert not details["valid"] and details["converged"]==(steps!=2)
+        assert details["candidate"]==c and details["solution_kind"]=="valid"
+        assert details["valid"] and details["converged"]==(steps!=2)
         pars={r["parameter"]:r["value"] for r in csv_rows(archive.read("parameters.csv"))}
-        assert pars["candidate_available"]=="True" and pars["tau_se_1"]==""
+        assert pars["candidate_available"]=="False" and float(pars["tau_se_1"])==pytest.approx(err)
         assert pars["last_iteration"]==str(steps==2)
         assert pars["candidate_component_reasons_1"]==c["component_reasons"][0][0]
         rows=csv_rows(archive.read("trace.csv"))
-        assert {r["valid"] for r in rows}=={"False"}
+        assert {r["valid"] for r in rows}=={"True"}
         assert {r["trace_source"] for r in rows}=={source}
-        assert {r["solution_kind"] for r in rows}=={"candidate"}
+        assert {r["solution_kind"] for r in rows}=={"valid"}
         assert rows[124]["group_background_counts"]=="3.0"
         np.testing.assert_allclose([float(r["native_model_counts"]) for r in rows[:125]],expected)
         assert all(not r["native_model_counts"] for r in rows[125:])
@@ -75,7 +76,7 @@ def test_rejected_trace_and_paper_preserve_model_without_se(desktop,tmp_path,ste
         assert meta["trace_states"][0]["candidate"]==c
         svg=ET.fromstring(archive.read("TRPL.svg"))
         stamp=" ".join(svg.find(".//*[@id='fit-screening']").itertext())
-        assert "Rejected candidate" in stamp and "No model" in stamp
+        assert "Returned fit" in stamp and "No model" in stamp and "Rejected" not in stamp
         assert ("last iteration" in stamp)==(steps==2)
         with Image.open(io.BytesIO(archive.read("TRPL.png"))) as im:
             assert json.loads(im.info["PL1"])==json.loads(svg.find("{*}metadata").text)
@@ -84,10 +85,10 @@ def test_rejected_trace_and_paper_preserve_model_without_se(desktop,tmp_path,ste
             missing=svg.find(f".//*[@id='p2-{element}']")
             assert missing is None or len(missing)==0
         table=csv_rows(archive.read("parameters.csv"))
-        assert [r["solution_kind"] for r in table]==["candidate","unavailable"]
-        assert table[0]["tau_se_1"]==table[1]["tau_1"]==""
+        assert [r["solution_kind"] for r in table]==["valid","unavailable"]
+        assert float(table[0]["tau_se_1"])==pytest.approx(err) and table[1]["tau_1"]==""
         rows=csv_rows(archive.read("Origin.csv"))
-        assert rows[0]["P1_valid"]=="False" and rows[0]["P1_status"]=="4"
+        assert rows[0]["P1_valid"]=="True" and rows[0]["P1_status"]=="4"
         assert all(r["P2_X0_Y0_model_counts"]=="" for r in rows)
         for key,values in {"model":expected,"C1":expected-3,"background":np.full(125,3.),
                            "residual":np.asarray(trace["raw"][:125])-expected}.items():
@@ -101,7 +102,7 @@ def test_rejected_trace_and_paper_preserve_model_without_se(desktop,tmp_path,ste
 
 
 @pytest.mark.parametrize("settings,status", [({"tau_init":[450.]},4),({"max_iter":2},6)])
-def test_no_model_without_replayable_candidate(desktop,tmp_path,settings,status):
+def test_no_model_before_solve_but_returned_final_iterate_is_exported(desktop,tmp_path,settings,status):
     # The limit can be hit before solving. A status code alone cannot
     # license plotting initial guesses as a rejected, evaluated curve.
     data=launch(desktop,**settings)
@@ -109,29 +110,34 @@ def test_no_model_without_replayable_candidate(desktop,tmp_path,settings,status)
     assert point["values"]["status"]==status and point["candidate"] is None
     with zipfile.ZipFile(desktop.export(dict(data,format="paper_zip"),tmp_path)) as archive:
         state=json.loads(archive.read("settings.json"))["trace_states"][0]
-        assert state["solution_kind"]=="unavailable" and not state["last_iteration"]
+        has_return = status == 6
+        assert state["solution_kind"] == ("valid" if has_return else "unavailable")
+        assert state["last_iteration"] == has_return
         summary=csv_rows(archive.read("parameters.csv"))[0]
-        assert not summary["tau_1"] and not summary["background"]
+        assert bool(summary["tau_1"]) == bool(summary["background"]) == has_return
         trace=csv_rows(archive.read("point_1.csv"))
-        assert all(not r["native_model_counts"] and not r["residual_counts"] for r in trace)
+        assert any(r["native_model_counts"] for r in trace) == has_return
+        assert any(r["residual_counts"] for r in trace) == has_return
+        if has_return:
+            np.testing.assert_allclose([float(r["native_model_counts"]) for r in trace[:125]], point["native_model"][:125])
         tree=ET.fromstring(archive.read("TRPL.svg"))
-        assert tree.find(".//*[@id='p1-fit']/{*}polyline") is None
-        assert tree.find(".//*[@id='p1-residual']") is None
+        assert (tree.find(".//*[@id='p1-fit']/{*}polyline") is not None) == has_return
+        assert (tree.find(".//*[@id='p1-residual']") is not None) == has_return
 
 
-def test_rejected_fixed_model_multiple_causes(desktop,tmp_path):
+def test_fixed_model_multiple_advisories(desktop,tmp_path):
     data=launch(desktop,components=2,tau_init=[1.,1.01],tau_fix=[True,True],
                 amp_init=[50.,.0001],amp_fix=[True,True])
     record=desktop.point(data)
     c=record["candidate"]
     assert c["status"]==5 and c["evaluation_only"] and not c["last_iteration"]
-    assert c["component_flags_2"]==48 and not record["values"]["valid"]
+    assert c["component_flags_2"]==48 and record["values"]["valid"]
     rows=csv_rows(desktop.export(dict(data,format="paper_summary"),tmp_path).read_bytes())
     row=rows[0]
     assert row["candidate_pairs"]=="1+2" and row["candidate_component_flags_2"]=="48"
     assert row["candidate_component_reasons_2"]==" | ".join(c["component_reasons"][1])
     assert row["evaluation_only"]=="True" and row["converged"]=="False"
-    assert row["used_components"]=="0" and row["candidate_components"]=="2"
+    assert row["used_components"]=="2" and row["candidate_components"]=="2"
     assert not any(row[k] for k in ("tau_se_1","tau_se_2","amp_se_1","amp_se_2"))
     tree=ET.parse(desktop.export(dict(data,format="paper_svg"),tmp_path))
     stamp=" ".join(tree.find(".//*[@id='fit-screening']").itertext())
@@ -145,31 +151,33 @@ def test_current_map_policy_and_unavailable_pixels(desktop,tmp_path,steps):
         state=desktop.candidates(dict(data,include_candidates=include))
         data["rev"]=state["rev"]
         policy=desktop.run.policy()
-        assert policy["include_candidates"]==include
-        assert policy["valid"]==(0 if steps==2 else 3)
-        assert policy["candidate_count"]==9 and policy["last_iteration_count"]==(9 if steps==2 else 0)
+        assert not policy["include_candidates"]
+        assert policy["valid"] == 12 and policy["unavailable_count"] == 3
+        assert policy["candidate_count"]==0 and policy["last_iteration_count"]==(12 if steps==2 else 0)
         folder=tmp_path/str(include)
         folder.mkdir()
         with zipfile.ZipFile(desktop.export(dict(data,format="bundle"),folder)) as archive:
             meta=json.loads(archive.read("analysis.json"))
             assert meta["fit"]["candidate_policy"]==policy
-            assert meta["trace"]["solution_kind"]=="candidate"
+            assert meta["trace"]["solution_kind"]=="valid"
             diagnostics=csv_rows(archive.read("candidate_diagnostics.csv"))
-            assert len(diagnostics)==9 and all(r["valid"]=="False" for r in diagnostics)
+            assert len(diagnostics)==9 and all(r["valid"]=="True" for r in diagnostics)
             assert all(r["last_iteration"]==str(steps==2) for r in diagnostics)
             matrix=np.loadtxt(io.BytesIO(archive.read("tau_int.csv")),delimiter=",")
-            assert np.isnan(matrix[0,0]) and np.isfinite(matrix[0,1])==include
-            assert np.isnan(np.loadtxt(io.BytesIO(archive.read("tau_se_1.csv")),delimiter=",")[0,1])
+            assert np.isnan(matrix[0,0]) and np.isfinite(matrix[0,1])
+            assert np.isfinite(np.loadtxt(io.BytesIO(archive.read("tau_se_1.csv")),delimiter=",")[0,1])
             with Image.open(io.BytesIO(archive.read("tau_int.tif"))) as im:
                 assert json.loads(im.tag_v2[270])["candidate_policy"]==policy
                 np.testing.assert_allclose(np.asarray(im),matrix,equal_nan=True,rtol=1.e-6)
         region=csv_rows(desktop.export(dict(data,format="paper_roi"),folder).read_bytes())
-        assert region[1]["fit_valid"]=="0" and region[1]["solution_kind"]=="candidate"
-        assert region[1]["candidate_included"]==str(int(include))
-        assert bool(region[1]["tau_int"])==include
+        assert region[1]["fit_valid"]=="1" and region[1]["solution_kind"]=="valid"
+        assert region[1]["candidate_included"]=="0"
+        assert float(region[1]["tau_int"]) == pytest.approx(matrix[0,1])
         assert region[1]["last_iteration"]==str(int(steps==2))
         assert region[0]["solution_kind"]=="unavailable" and region[0]["tau_int"]==""
         if include:
             svg=ET.parse(desktop.export(dict(data,format="paper_map_svg"),folder))
             assert json.loads(svg.find("{*}metadata").text)["candidate_policy"]==policy
-            assert "included" in "".join(svg.find(".//*[@id='fit-screening']").itertext())
+            stamp = " ".join(svg.getroot().itertext())
+            assert "rejected candidates" not in stamp
+            assert ("unconverged final iterates" in stamp) == (steps == 2)

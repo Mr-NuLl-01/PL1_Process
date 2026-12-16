@@ -133,8 +133,8 @@ const layerFor=slot=>slot===0?app.ws.native[0].key:$('layer').value;
 const labelFor=key=>app.ws.metrics.find(m=>m.key===key)?.label||key;
 const unitFor=m=>m?.normalized?'0–1':['reliability','converged'].includes(m?.key)?'':m?.units||'';
 const statusKey=key=>['status','requested_status','status_1','status_2'].includes(key);
-const reliabilityNames=['无效','需复核','未触发警告'];
-const warningNames=['相对标准误 ≥ 50%','自由背景与慢 τ 的相关系数绝对值 ≥ 0.95',
+const reliabilityNames=['无数值返回','需复核','未触发警告'];
+const warningNames=['相对标准误 ≥ 50% 或信息矩阵非有限','自由背景与慢 τ 的相关系数绝对值 ≥ 0.95',
   '近优初值解的寿命分歧 ≥ ln(1.25)','前两阶 BIC 差 < 2','慢 τ 超过拟合窗宽','无第二个有效阶数供 BIC 比较'];
 function warnings(code){
   return warningNames.filter((_,j)=>code&(1<<j)).join('、');
@@ -147,7 +147,7 @@ function mapValue(m,v,digits){
   if(m.key==='evaluation_only')return v?'固定模型评估':'拟合或未求解';
   if(m.key==='candidate_mask')return v?'有候选':'无候选';
   if(m.key==='candidate_included')return v?'已纳入':'未纳入';
-  if(m.key==='last_iteration_mask')return v?'未收敛·末次迭代':'非末次迭代候选';
+  if(m.key==='last_iteration_mask')return v?'未收敛·末次迭代':'非未收敛末次迭代';
   return num(v,digits);
 }
 const orderName=k=>['未通过','单指数','双指数','三指数'][k]||'—';
@@ -232,7 +232,7 @@ function drawMaps(box=null) {
     foot.innerHTML=`<span class="${candidate?'candidate-tag':''}">${tag} <b>${htmlEscape(textValue)}</b> ${order?'':htmlEscape(units)}</span>
       <span class="${stale?'alert':''}">${stale?'参数已改，请重算':countText+' · 轴 '+xy}</span>`;
     foot.title=`显示范围 ${num(m.view.vmin)} – ${num(m.view.vmax)}；色标外 ${int(m.clipped)} 像素，原值未裁剪；网格坐标从左上首像素起算。`;
-    if(m.omitted)foot.title='浅黄：有有效低阶结果，但未采用这一分量。格纹：拟合未通过。数值导出均为空值，请对照实际阶数和状态图。'+foot.title;
+    if(m.omitted)foot.title='浅黄：有有效低阶结果，但未采用这一分量。格纹：没有返回值。数值导出均为空值，请对照实际阶数和状态图。'+foot.title;
     if(order)foot.title=order.note+'。'+foot.title;
     all('.map-panel')[slot].classList.toggle('stale',stale);
   });
@@ -310,6 +310,8 @@ function drawDecay(window=null) {
     text+=`<span class="minor">${weighted?'WLS':'D'}/ν <b>${num(weighted?v.wls_reduced:v.quality,3)}</b></span><span class="bg-result" title="当前空间求和范围内，每原生时间道的期望背景计数">背景/道 <b>${num(v.background,4)}</b></span>`;
     const check=t.background_check;
     text+=`<span class="minor quiet" title="拟合窗口内的原生零计数道">零道 <b>${int(check.zero_bins)}/${t.settings.stop-t.settings.start}</b></span>`;
+    if(t.settings.engine==='native'&&!v.converged&&!v.evaluation_only)
+      text+='<span class="bad">未收敛 · 保留末次值</span>';
     if(v.reliability===1)text+=`<span class="bad" title="${htmlEscape(warnings(v.warning_flags))}">需复核</span>`;
     else if(Array.from({length:n},(_,i)=>i+1).some(i=>v['tau_se_'+i]>=.5*v['tau_'+i]))
       text+='<span class="bad" title="至少一个寿命分量的标准误不小于该寿命的一半">弱约束</span>';
@@ -626,7 +628,7 @@ function runStatus() {
   el.title='';
   if(dirty()) {el.textContent='新参数仅用于选点，请重新拟合全图';el.classList.add('attention');}
   else if(run) {
-    el.textContent=`${int(run.valid)}/${int(n)} 有效 · ${run.seconds.toFixed(2)} s`;
+    el.textContent=`${int(run.valid)}/${int(n)} 有数值 · ${run.seconds.toFixed(2)} s`;
     if(run.order_counts){
       const counts=run.order_counts.slice(1,run.settings.components+1);
       el.title=counts.map((c,i)=>orderName(i+1)+' '+int(c)).join(' · ')+' · 弱约束 '+int(run.weak);
@@ -855,7 +857,6 @@ async function activate(workspace,fromFrame=false,restoring=false) {
     }else say('本帧已重新检查采集边界并恢复默认参数，请核对拟合窗口。');
     app.cfg.components=previous.cfg.components;
     app.cfg.engine=previous.cfg.engine||'native';
-    app.cfg.model_choice='strict';
   }
   app.traceView={grid:ws.defaults?.rebin??1,rate:false,residual:'raw',showBackground:true};
   $('gate-settings').open=ws.has_trace&&app.cfg.gate_mode!=='manual';
@@ -1182,6 +1183,7 @@ for(const slot of [0,1]) {
       const order=orderAt(m,index);
       const name=order?order.label+' · '+order.note:mapValue(m,v,6)+' '+unitFor(m);
       lines.push(`${m.label}   ${name}${isStale(m.key)?'（上次）':''}`);
+      if(m.last_iteration_mask?.[index]&&requiresFit(m.key))lines.push('未收敛 · 保留末次迭代值');
       const tag=candidateTag(m,index);
       if(tag&&slot===1&&m===app.maps[1])lines.push(tag+' · 点击回放，仍未通过筛查');
       if(m.key==='warning_flags'&&!m.normalized&&v)lines.push(warnings(v));
@@ -1475,7 +1477,7 @@ click('trace-expand',()=>{
       <label>主图固定组宽<select id="trace-grid">${ws.resolutions.map(({rebin})=>`<option value="${rebin}">× ${rebin} 道</option>`).join('')}</select></label>
       <label>纵轴单位<select id="trace-units"><option value="count">计数 · 实际组宽</option><option value="rate">计数率 · 每原生道</option></select></label>
       <label>拟合组残差<select id="trace-residual">${Object.entries(residualLabels).map(([k,n])=>`<option value="${k}">${n}</option>`).join('')}</select></label>
-      <label>定位标记<select id="trace-mark"><option value="selected">本次定位峰</option><option value="local_peak">旧版局部峰</option><option value="raw">首个原生最高道</option><option value="group_peak">首个固定最高组</option><option value="pulse_peak">邻道支持峰</option><option value="reference_peak">全图参考峰</option><option value="start">实际 T₁</option></select></label>
+      <label>定位标记<select id="trace-mark"><option value="selected">本次定位峰</option><option value="local_peak">T₂ 前实测峰</option><option value="raw">首个原生最高道</option><option value="group_peak">首个固定最高组</option><option value="pulse_peak">邻道支持峰</option><option value="reference_peak">全图参考峰</option><option value="start">实际 T₁</option></select></label>
     </div>
     <div class="inspect-top">
       <span id="trace-window"></span>
@@ -1724,7 +1726,7 @@ function orderDetails(t){
     return `<tr${k===selected?' class="winner"':''}><td>${orderName(k)}</td><td>${num(v['bic_'+k],7)}</td><td>${htmlEscape(app.meta.statuses[status])}</td><td>${k===selected?'采用':'—'}</td></tr>`;
   }).join('');
   return `<h3 id="order-summary">${summary}</h3>
-    ${compare?`<table class="analytic" id="order-table"><thead><tr><th>候选</th><th>BIC</th><th>数值筛查</th><th>结果</th></tr></thead><tbody>${tableRows}</tbody></table>
+    ${compare?`<table class="analytic" id="order-table"><thead><tr><th>候选</th><th>BIC</th><th>数值诊断</th><th>结果</th></tr></thead><tbody>${tableRows}</tbody></table>
     <p class="hint">在同一组观测上比较，BIC 较小者优先。未采用的分量留空，不补 0。
     ${v.bic_gap==null?'没有第二个有效候选。':'前两名相差 '+num(v.bic_gap,4)+'；这不是置信度。'}</p>`:''}
     ${v.max_relative_se>=.5?'<div class="note warn">最大相对标准误 '+num(100*v.max_relative_se,4)+'%。数值收敛不等于测到了多个独立寿命。</div>':''}
@@ -1776,7 +1778,7 @@ click('details',()=>{
     ['最高组首（全部并列）',maxima(q.group_peaks)],
     ['邻道支持峰 / 全图参考峰',`${q.pulse_peak??'—'} / ${q.reference_peak??'—'} bin`],
     ...(independentGate(cfg.gate_mode)?[['定位 / 偏移 / 实际 T₁',`${v.peak_bin??'—'} / ${cfg.peak_offset} / ${q.start??'—'} bin`]]:[]),
-    ['旧版局部峰 / 全段全图峰',`${q.local_peak??'未定位'} / ${q.global_peak??'未定位'} bin`],
+    ['T₂ 前实测峰 / 全段全图峰',`${q.local_peak??'未定位'} / ${q.global_peak??'未定位'} bin`],
     ['T₂ 前实测最高道（首个）',`${t.gate_check.measured_max??'—'} bin`],
     ['拟合窗口',t.gate_check.start==null?'无可用区间':`[${cfg.start}, ${cfg.stop}) bin，合并 ×${cfg.rebin}`],
     ['窗口内 / 全部光子',int(v.counts)+' / '+int(t.total)],
@@ -1792,7 +1794,7 @@ click('details',()=>{
   ];
   modal(t.source==='map'?'整图拟合像素 · 原结果':'单点与选区拟合',`<p><span class="pill ${v.valid?'ok':'warm'}">${v.status} · ${htmlEscape(t.reason)}</span>　${htmlEscape(t.backend.toUpperCase())}</p>
     <h3>${candidate?htmlEscape(candidateSummary(t)):v.evaluation_only?'固定模型评估':cfg.model_choice==='bic'?'实验性择阶 · '+orderName(v.used_components):'固定'+orderName(cfg.components)}</h3>
-    ${t.candidate?`<div id="detail-candidate" class="note warn">${htmlEscape(t.candidate.reasons.join('。'))}。${candidate?'仅供检查，不提供候选标准误。':'未显示候选参数。'}</div>`:''}
+    ${t.candidate?`<div id="detail-candidate" class="note warn">${htmlEscape(t.candidate.reasons.join('。'))}。${candidate?'仅供检查，不提供候选标准误。':'标记仅供诊断，保留原拟合数值。'}</div>`:''}
     <table id="detail-components" class="analytic"><thead><tr><th>分量</th><th>τ / ns</th><th>标准误</th><th>振幅</th><th>α</th><th>f</th><th>窗内占比</th>${candidate?'<th>分量标记</th>':''}</tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(n=>'<td>'+htmlEscape(n)+'</td>').join('')+'</tr>').join('')}</tbody></table>
     <p class="hint">α 按 T₁ 振幅，f 按 A × τ 加权。窗内占比按各拟合分量在有限时间窗内的预计计数计算，扣除背景。</p>
     ${issDetails(t,htmlEscape)}
@@ -1870,10 +1872,10 @@ function help(){
     <p>主界面选择单、双、三指数后，全图严格使用所选阶数。展开结果表右侧的「初值与 Fix」或「手动初值」分别填写 τ 和振幅。留空时各像素自动估计。Native 可用 Fix 固定单项。收起后手填值继续生效，点「自动初值」清除。振幅以实际空间支持在 T₁ 的每原生道计数表示。Fraction 按 A × τ 计算，Alpha 按 A 计算。</p>
     <p>「实验性功能」内可试用 Poisson BIC 选阶、IRF、联合动力学及扩展诊断。手填初值、固定值和振幅范围只适用于固定阶数，不能同时使用零时刻外推。</p>
     <h3>04　全图与导出</h3>
-    <p>状态 4 表示参数触界，状态 5 表示分量退化。若求解器保存了可回放的有限候选，曲线和参数表会保留原阶数。表中标出 τ 或 A 的上下限、窗内贡献过低和近重合的分量对。信息矩阵病态属于整体问题。数值收敛仍可能未通过筛查，异常候选不提供标准误。无解时只看实测，不能据此读取寿命。</p>
-    <p>「未收敛·末次迭代」只指状态 4 或 5 中参数有限、可安全重建的最后一次迭代。它属于异常候选，不能视为收敛的估计。全参数固定的模型单独标为评估。状态 6 及无法安全重建的结果不显示候选曲线或参数。</p>
-    <p>新拟合的参数图默认包含可回放的有限候选，按数值着色。「标出拟合不良点」在参数图上用所选颜色标记这些像素，只改显示。取消「包含有限候选」可将候选从参数图、直方图与数值导出中排除，不重新拟合或改变有效性。排除后仍可点击原位置回放。状态、有效性与标准误保持原值，无解像素保持缺失。</p>
-    <p>点击拟合结果图的像素切换「整图」曲线。该曲线用已保存的参数重建，不会被当前设置覆盖；可同时导出参数表和逐道曲线。按 Ctrl + Enter 计算全图；点击右图标题切换寿命、背景、拟合质量或状态码图。方格纹代表无效值。两图独立设置色标，直方图在下方切换来源；数值表不因调色而裁剪。</p>
+    <p>Native 会保留求解器返回的有限参数。状态 4 提示参数触界，5 提示分量接近、贡献小或信息矩阵存在问题，6 提示未收敛或目标函数非有限。状态和误差供复核，不用于删除估计。标准误无法计算时单独留空。</p>
+    <p>「未收敛·末次迭代」表示显示的是最后一次迭代返回值，可能同时触界或分量退化。全部参数都固定时只评估模型，不计作未收敛。若时间窗过窄，请提高 Res 或手动调整窗口，工作台会保留原始曲线，不自动改写 T₁。</p>
+    <p>参数图、直方图和数值导出沿用返回值。没有数值的像素保留位置和诊断，数值表中留空或记作 NaN。色标范围和显示归一化不改动 CSV 或 TIFF；如需归一化数值，导出时单独勾选。</p>
+    <p>点击拟合结果图的像素切换「整图」曲线。该曲线用已保存的参数重建，不会被当前设置覆盖；可同时导出参数表和逐道曲线。按 Ctrl + Enter 计算全图；点击右图标题切换寿命、背景、拟合质量或状态码图。方格纹代表该层无数值。两图独立设置色标，直方图在下方切换来源；数值表不因调色而裁剪。</p>
     <h3>05　数值 TIFF 和图件</h3>
     <p>静态 TIFF 可独立导入并分布统计，不含原始衰减。图件设置支持坐标、ROI 裁切、色标或单独色条、扫描尺寸校准和有/无标尺双份导出。高像素 SVG 仍可编辑文字与坐标，图像本体为无损嵌入；小图尽量使用原生矢量。</p>
     <p>点击「FLIM Phasor」或「关联图」进行圈选和回投。寿命 TIFF 仅可计算单指数等效相量。通过「科研绘图」设置图件与输出样式，「工作区」用于保存和恢复设置。</p>

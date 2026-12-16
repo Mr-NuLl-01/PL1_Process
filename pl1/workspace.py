@@ -369,7 +369,8 @@ class Workspace:
             if run is None:
                 raise ValueError("尚无整图拟合结果。")
             return work.map_point(data["point"], run)
-        return work.point(data["point"], make_settings(work.dataset, data["settings"]), engine_dir=engine_dir)
+        return work.point(data["point"], make_settings(work.dataset, data["settings"], preview=True),
+                          engine_dir=engine_dir)
 
     def _display(self, display, work=None):
         from . import paper
@@ -645,10 +646,10 @@ class Workspace:
             engines.require(cfg,self.iss_directory)
             if cfg.engine != "native":
                 engines.ENGINES[cfg.engine].adapter().validate(work,cfg)
-            self._job_id += 1
-            include = False
+            include = data.get("include_candidates", False)
             if type(include) is not bool:
                 raise ValueError("候选开关应为布尔值")
+            self._job_id += 1
             job = self.job = Job(self._job_id, work.height * work.width, cfg.dump())
             self._thread = Thread(target=self._compute, args=(job, work, cfg, include), daemon=True,
                                   name=f"pl1-fit-{job.id}")

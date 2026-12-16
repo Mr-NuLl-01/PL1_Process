@@ -75,10 +75,14 @@ def diagnostics(page):
     page.click("#exp-diagnostics")
 
 
-def download(page, temp, kind, slot=None):
+def download(page, temp, kind, slot=None, *, numeric_normalized=False):
     page.click("#export")
     if slot is not None:
         page.select_option("#ex-layer", str(slot))
+    if kind in ("csv", "tif"):
+        assert not page.is_checked("#ex-numeric-normalize")
+        if numeric_normalized:
+            page.check("#ex-numeric-normalize")
     with page.expect_download(timeout=60000) as record:
         page.click("#dl-" + kind)
     path = temp / record.value.suggested_filename
@@ -140,11 +144,21 @@ def exercise(page, temp, screens):
     page.check("#normalize")
     page.click("#color-apply")
     page.wait_for_selector("#dialog", state="hidden")
-    matrix = np.loadtxt(download(page, temp, "csv"), delimiter=",")
-    assert matrix.shape == (72, 96) and np.nanmin(matrix) == 0 and np.nanmax(matrix) == 1
-    with Image.open(download(page, temp, "tif")) as im:
+    # Display normalization is not permission to transform numeric output.
+    # Check both formats, including the UI checkbox's default on every open.
+    raw = np.loadtxt(download(page, temp, "csv", 1), delimiter=",")
+    assert raw.shape == (72, 96) and np.nanmax(raw) > 1
+    with Image.open(download(page, temp, "tif", 1)) as im:
         assert im.mode == "F"
-        np.testing.assert_allclose(np.asarray(im), matrix, atol=1e-7)
+        np.testing.assert_allclose(np.asarray(im), raw, equal_nan=True, rtol=1e-6)
+    matrix = np.loadtxt(download(page, temp, "csv", 1, numeric_normalized=True), delimiter=",")
+    expected = (raw-np.nanmin(raw))/(np.nanmax(raw)-np.nanmin(raw))
+    np.testing.assert_allclose(matrix, expected, equal_nan=True, atol=1e-12)
+    with Image.open(download(page, temp, "tif", 1, numeric_normalized=True)) as im:
+        assert im.mode == "F"
+        np.testing.assert_allclose(np.asarray(im), matrix, equal_nan=True, atol=1e-7)
+    again = np.loadtxt(download(page, temp, "csv", 1), delimiter=",")
+    np.testing.assert_array_equal(again, raw)
     with Image.open(download(page, temp, "png")) as im:
         assert im.width > 256 and im.height > 256
         im.verify()

@@ -116,9 +116,15 @@ class FitTests(unittest.TestCase):
         y[-2, 99] = -1
         y[-1, 45] = np.nan
         res = fit_map(y, FitConfig(.1, rebin=4))
-        np.testing.assert_array_equal(res.maps["status"], [0, 1, 1, 3, 3, 2, 2])
-        np.testing.assert_array_equal(res.maps["valid"], [True] + [False]*6)
-        self.assertTrue(np.isnan(res.maps["tau_amp"][1:]).all())
+        np.testing.assert_array_equal(res.maps["status"][[0, 1, 5, 6]], [0, 1, 2, 2])
+        present = np.array([True, False, True, True, True, False, False])
+        np.testing.assert_array_equal(res.maps["valid"], present)
+        np.testing.assert_array_equal(np.isfinite(res.maps["tau_amp"]), present)
+        np.testing.assert_allclose(res.maps["counts"][:5], y[:5].sum(-1))
+        # Only a user-requested threshold suppresses low-count fits.
+        threshold = fit_map(y, FitConfig(.1, rebin=4, min_counts=2)).maps
+        self.assertEqual(threshold["status"][2], 1)
+        self.assertAlmostEqual(threshold["counts"][2], 1.2)
         self.assertTrue(np.isnan(res.maps["counts"][-2:]).all())
         self.assertEqual(res.maps["counts"][1], 0)
 
@@ -129,8 +135,11 @@ class FitTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 r = fit_trace(y, FitConfig(.1, **kwargs))
                 self.assertEqual(r.values["status"], expected)
-                self.assertTrue(np.isnan(r.fitted).all())
-                self.assertTrue(np.isnan(r.values["tau_int"]))
+                self.assertTrue(r.values["valid"])
+                self.assertTrue(np.isfinite(r.fitted).all())
+                self.assertTrue(np.isfinite(r.values["tau_int"]))
+                np.testing.assert_array_equal(r.observed, y)
+                np.testing.assert_allclose(r.residual, y-r.fitted)
 
     def test_validation(self):
         for opts in ({"dt_ns": 0}, {"dt_ns": np.nan}, {"start": 7, "stop": 7},

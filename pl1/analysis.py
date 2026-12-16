@@ -105,7 +105,7 @@ def _real(value, label, *, low=0, optional=False):
     return n
 
 
-def make_settings(dataset: Dataset, params: dict) -> Settings:
+def make_settings(dataset: Dataset, params: dict, *, preview=False) -> Settings:
     from .engines import ENGINES
     engine = params.get("engine","native")
     if not isinstance(engine,str) or engine not in ENGINES:
@@ -168,7 +168,8 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
     cfg = replace(cfg, **rows, amp_min=_real(params.get("amp_min"), "振幅下界", optional=True),
                   amp_max=_real(params.get("amp_max"), "振幅上界", optional=True))
     fit.validate_parameters(cfg)
-    if mode == "manual" and (stop <= start or math.ceil((stop-start)/rebin) < cfg.minimum_groups):
+    short = math.ceil((stop-start)/rebin) < cfg.minimum_groups
+    if mode == "manual" and (stop <= start or short and not (preview and engine == "native")):
         raise ValueError(f"拟合窗口过窄，至少需要 {cfg.minimum_groups} 个合并后的时间点。请扩大区间或提高 Res。")
     fit.validate_background(cfg, length, active, check_overlap=mode == "manual")
     def optional_int(key, low, high):
@@ -330,7 +331,7 @@ _METRICS = {
     "max_relative_se": ("最大相对标准误", "Maximum lifetime SE / lifetime", "", "magma"),
     "bic_gap": ("前两名 BIC 差值", "BIC gap: next minus best", "", "cividis"),
     "candidate_mask": ("可回放异常候选", "Available rejected candidates", "0 / 1", "grayscale"),
-    "last_iteration_mask": ("未收敛·末次迭代候选", "Unconverged last iterate", "0 / 1", "grayscale"),
+    "last_iteration_mask": ("未收敛·末次迭代", "Unconverged last iterate", "0 / 1", "grayscale"),
     "candidate_included": ("已纳入异常候选", "Included rejected candidates", "0 / 1", "grayscale"),
     "iss_tau_amplitude_reported": ("ISS 原厂振幅加权", "ISS reported amplitude-weighted lifetime", "ns", "turbo"),
     "iss_tau_fraction_reported": ("ISS 原厂分数加权", "ISS reported fraction-weighted lifetime", "ns", "turbo"),
@@ -500,10 +501,9 @@ class Analysis:
 
     def desktop_defaults(self):
         """Explicit desktop policy, independent of legacy recipe and API defaults."""
-        start = self.defaults["start"]
-        if self.active[1]-start <= 3*self.preferred_rebin:
-            start = self.active[0]
-        return dict(self.defaults, start=start, backend="cpu", gate_mode="manual", loss="measured_wls",
+        # Manual T1 is the measured maximum. A short tail must result in
+        # the normal, visible window warning, not a fit of the entire pulse.
+        return dict(self.defaults, backend="cpu", gate_mode="manual", loss="measured_wls",
                     engine="native", bounds_policy="wide",
                     tau_init=[], amp_init=[], tau_fix=[], amp_fix=[], amp_min=None, amp_max=None)
 
@@ -535,7 +535,7 @@ class Analysis:
         search = settings.search(self.active)
         if tuple(self.active) == search:
             return self.peak
-        return int(gating.supported_peak(self.global_trace, search))
+        return int(gating.measured_peak(self.global_trace, search))
 
     def _point_input(self, point, settings: Settings):
         x0, y0, x1, y1 = bounds = self.selection(point, settings.radius)
@@ -547,16 +547,31 @@ class Analysis:
 
     def _pack_trace(self, stored, backend, note, bounds, raw, settings, cfg, source, point,
                     candidate=None):
-        replayable = bool(candidate and candidate["available"])
+        replayable = bool(not stored["valid"] and candidate and candidate["available"])
         reason = fit.STATUS.get(int(stored["status"]), "未识别状态")
-        if candidate:
-            reason += " · 异常候选（无效）" if replayable else " · 无可回放候选"
-            if candidate.get("last_iteration"):
-                reason += " · 未收敛·末次迭代"
-        elif stored["status"] == 4 and not stored["converged"]:
-            reason += " · 未生成可回放候选"
+        if stored["valid"]:
+            if stored.get("evaluation_only"):
+                reason += " · 全固定模型评估"
+            elif settings.engine == "native" and not stored["converged"]:
+                reason += " · 保留未收敛末次迭代"
+        elif replayable:
+            reason += " · 旧版诊断回放"
+        elif stored["status"] == 4:
+            reason = "手动初值超出本窗口搜索范围，未运行求解"
         actual = stored.get("gate_start", cfg.start)
-        if np.isfinite(actual):
+        if stored["status"] == 11 and settings.gate_mode == "manual" and not stored["valid"]:
+            # A real, short window is still displayable. Keep its exact
+            # raw/group counts and nominal T1; do not fabricate a fit.
+            left = np.arange(cfg.start, cfg.stop, cfg.rebin)
+            widths = np.minimum(cfg.rebin, cfg.stop-left)
+            t = (left + (widths-1)*.5)*cfg.dt_ns
+            obs = np.add.reduceat(raw[:cfg.stop], left, dtype=np.float64)
+            absent = np.full(len(left), np.nan)
+            result = fit.PointResult(stored, t, obs, absent, absent, backend, note)
+            native_parts = np.full((cfg.components, len(raw)), np.nan)
+            grouped_parts = np.full((cfg.components, len(left)), np.nan)
+            native_model = np.full(len(raw), np.nan)
+        elif np.isfinite(actual):
             cfg = replace(cfg, start=int(actual))
             if replayable:
                 result = fit.replay_candidate(raw, cfg, candidate, backend, note)
@@ -580,7 +595,7 @@ class Analysis:
             native_model = np.full(len(raw), np.nan)
         values = {**result.values, **_fractions(result.values, settings.fit.components)}
         lo, hi = self.active
-        local = int(gating.supported_peak(raw, self.active, stop=cfg.stop))
+        local = int(gating.measured_peak(raw, self.active, stop=cfg.stop))
         hi = cfg.stop
         measured_peak = int(np.argmax(raw[lo:hi])) + lo if np.any(raw[lo:hi]) else None
         a, z = settings.search(self.active)
@@ -620,6 +635,16 @@ class Analysis:
             return external(self,settings,engine_dir,point=point)
         bounds, raw, cfg = self._point_input(point, settings)
         cfg = replace(cfg, backend="cpu")
+        if settings.gate_mode == "manual" and math.ceil((cfg.stop-cfg.start)/cfg.rebin) < cfg.minimum_groups:
+            values = fit._empty(1, cfg.components, cfg.model_choice, cfg.loss, cfg.export_axis,
+                                manual=cfg.manual_parameters)
+            stored = {key: value.item() for key, value in values.items()}
+            peaks = gating.peak_maps(raw, settings.search(self.active), settings.peak_rebin or cfg.rebin,
+                                      self.reference_peak(settings))
+            stored.update({k:v.item() for k,v in peaks.items()})
+            stored.update(status=11, gate_start=cfg.start, counts=float(raw[cfg.start:cfg.stop].sum()))
+            return self._pack_trace(stored, "none", "窗口过窄，仅预览原始数据", bounds, raw, settings,
+                                    cfg, "live", point)
         result = gating.apply(raw, cfg, settings.gate_mode, self.active,
                               self.reference_peak(settings), settings=settings)
         stored = {key: value.item() for key, value in result.maps.items()}
@@ -659,10 +684,12 @@ class Analysis:
         _cancelled(cancel)
         result.maps.update(_fractions(result.maps, settings.fit.components))
         candidates = result.candidates
-        mask = candidates["available"]
-        if np.any(mask & (~np.isin(result.maps["status"], (4,5)) | result.maps["valid"])):
-            raise RuntimeError("候选掩膜与原拟合状态不一致")
-        last = mask & ~candidates["converged"] & ~candidates["evaluation_only"]
+        # A diagnostic is not a second or excluded estimate. Count the
+        # returned native model even when no legacy side record exists.
+        maps = result.maps
+        mask = candidates["available"] & ~maps["valid"]
+        last = (maps["valid"] & ~maps["converged"] & np.logical_not(maps.get("evaluation_only", False)))
+        last |= mask & candidates["last_iteration"]
         result.maps.update(candidate_mask=mask, candidate_included=np.zeros_like(mask),
                            last_iteration_mask=last)
         for arrays in (result.maps, candidates):
