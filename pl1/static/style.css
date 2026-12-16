@@ -403,6 +403,14 @@ dialog:has(#ffs-panel){width:min(865px,calc(100vw - 48px))}
 @media(max-width:1060px){.trace-info .fit-tau {font-size:13px}#details{gap:7px;font-size:11px}}
 /* Quantitative decay inspection, without changing the fit or export. */
 #gate-mode {margin-bottom:7px}
+#peak-summary,#trace-support {display:block;font-size:11.5px;line-height:1.6;color:var(--second);
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#peak-summary:not(:empty) {white-space:pre-line;padding:5px 7px;background:#f2f5fb;border-radius:6px}
+#trace-support {margin:calc(5px - var(--gap)) 0 var(--gap);color:#056e62}
+#peak-options {border:0;padding:7px 0 0;margin:0}
+#peak-options summary {font-size:12px;color:var(--accent-ink)}
+#peak-options input {font-size:12px;padding-inline:6px}
+#peak-options .hint {margin-top:7px;color:var(--muted);font-size:11.5px;line-height:1.5}
 .bg-tip {font-size:11.5px;line-height:1.5;color:var(--muted);margin-top:5px}
 .bg-tip.bad {color:var(--error)}
 #bg-ref,#bg-fix:not([hidden]) {margin-top:7px}
@@ -418,6 +426,11 @@ dialog:has(#ffs-panel){width:min(865px,calc(100vw - 48px))}
 .trace-info .quiet {font-size:11px}
 dialog.wide:has(#trace-detail) {width:min(1260px,96vw);max-height:96vh}
 .inspect-controls {display:grid;align-items:end;gap:12px;grid-template-columns:155px 90px 84px 110px minmax(120px,1fr) auto}
+.inspect-metrics {display:grid;align-items:end;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:10px}
+.inspect-metrics select,.inspect-controls select {font-size:12px}
+dialog:has(#trace-detail) {--field-h:31px}
+#trace-note {white-space:pre-line}
+#trace-formula {color:var(--accent-ink)}
 .inspect-controls input[type=range] {display:block;width:100%;padding:0;accent-color:var(--accent);height:var(--field-h)}
 .inspect-top {margin-top:16px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--second)}
 .inspect-stage {width:100%;height:clamp(240px,48vh,630px);position:relative;margin-top:10px}
@@ -491,3 +504,151 @@ dialog.wide:has(#trace-detail) {width:min(1260px,96vw);max-height:96vh}
   #ph-studio .ph-bar.ph-toolbar {gap:5px}
 }
 #ph-studio #ph-coverage.ph-background-warning {border-left:4px solid #c25414;color:#932e0d;background:#fff0e7;font-weight:600}
+
+/* The table has one row per requested component at all supported sizes.
+   Leave the maps and the curve independent, sharing only vertical space. */
+.tiff-mode #parameter-panel {display:none}
+body:not(.tiff-mode) .plots {grid-template-rows:minmax(0,1.23fr) minmax(0,1fr) auto}
+#parameter-panel {padding:0 14px 7px}
+.parameter-head {display:flex;align-items:center;gap:12px;min-height:35px}
+.parameter-head h2 {flex:none;font-size:14px}
+#parameter-state {font-size:12px;color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#parameter-state.failed {color:var(--error)}
+.parameter-head .text-btn {color:var(--accent-ink);font-size:12px}
+#seed-point {background:var(--wash);padding-inline:9px}
+#parameter-table {width:100%;table-layout:fixed;border-collapse:collapse;text-align:center}
+#parameter-table .index-col {width:5%}
+#parameter-table .fix-col {width:5%}
+#parameter-table thead {background:#f3f6fb;color:var(--second)}
+#parameter-table th {padding:3px 0;font-size:11.5px;font-weight:550}
+#parameter-table tbody th {color:var(--accent-ink)}
+#parameter-table td {font:12.5px var(--mono);padding:3px 5px 0;overflow:hidden;text-overflow:ellipsis}
+#parameter-table input[type=number] {font-size:12px;text-align:center;height:26px;padding-inline:4px;border-radius:5px}
+#parameter-table input[type=number]::-webkit-inner-spin-button {display:none}
+#parameter-table input.fixed {color:#006a5c;border-color:#7abdb1;background:#effaf8}
+#parameter-table input:invalid {color:var(--error);border-color:var(--error)}
+#parameter-table input[type=checkbox] {width:15px;height:15px;vertical-align:middle;cursor:pointer}
+#parameter-table td:nth-child(2),#parameter-table td:nth-child(5) {font-weight:600;color:var(--accent-ink)}
+#parameter-panel:not(.edit-starts) :is(.seed-col,.fix-col,#seed-clear,#seed-point),
+#parameter-panel:not(.edit-starts) tr>:is(:nth-child(3),:nth-child(4),:nth-child(6),:nth-child(7)){display:none}
+#parameter-panel:not(.edit-starts) #parameter-table td{padding-block:5px;border-bottom:1px solid var(--hair)}
+#parameter-panel:not(.edit-starts) #parameter-table tbody tr:last-child td{border:0}
+#seed-toggle.has-starts,#result-engine{background:var(--wash);color:var(--accent-ink);font-size:11.5px;border-radius:5px;padding:2px 6px;white-space:nowrap}
+#seed-toggle[aria-expanded=true] i{transform:rotate(180deg)}
+#background-label{font-weight:400;color:var(--muted);margin-left:auto;margin-right:6px}
+#background-options{padding-bottom:0}
+.mark-tools{display:inline-flex;align-items:center;gap:5px;flex:none}
+#mark-poor{background:#f2f4ff;color:var(--accent-ink);padding:3px 8px;border:1px solid #d7dcf8;font-weight:600}
+#mark-poor[aria-pressed=true]{background:var(--accent);color:white;border-color:var(--accent)}
+#candidate-controls #bad-color{cursor:pointer;padding:1px;width:24px;height:22px;border-radius:5px}
+#bad-color::-webkit-color-swatch-wrapper{padding:1px}
+#bad-color::-webkit-color-swatch{border:none;border-radius:3px}
+#loss {width:auto;height:26px;font-size:12px;border:none;color:var(--accent-ink);background-color:var(--wash)}
+#time-step {color:var(--accent-ink);font-size:12px}
+#common-res {margin-bottom:5px}
+#common-res button {font-size:12px;padding-inline:3px}
+.field:has(#common-res:not([hidden])) {position:relative}
+.field:has(#common-res:not([hidden])) .label {padding-right:28px;min-height:24px}
+#common-res:not([hidden]) + #rebin {position:absolute;right:0;top:0;width:24px;height:24px;
+  color:transparent;padding:0;background-position:center;border-radius:6px}
+.gate-row input {padding-left:23px}
+.gate-row .prefix {left:7px}
+#gate-settings select {margin-top:7px}
+#gate-settings #peak {font-size:11.5px;color:var(--accent);margin-bottom:3px}
+#gate-policy {font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
+#gate-settings,#advanced {margin-bottom:9px}
+#advanced #cuda-guide {margin-top:6px}
+#flim-phasor,#correlation {font-size:12px;color:var(--accent-ink);padding-inline:5px}
+.topnav .experiment {background:transparent;color:var(--second)}
+@media(max-width:1340px) {
+  .map-tools {gap:7px}
+  .map-tools .text-btn {gap:4px;padding-inline:3px;font-size:12px}
+  .map-tools .text-btn [data-icon] {display:none}
+  #parameter-table td {font-size:12px}
+  .topbar {gap:10px;padding-inline:14px}
+  .actions {gap:6px}
+  .actions .button {padding-inline:10px}
+}
+@media(max-width:1120px) {
+  .topnav .text-btn {padding-inline:5px}
+  .actions .button [data-icon],.file-info [data-icon],.map-tools .seg [data-icon] {display:none}
+  .brand {font-size:17px}
+  .brand img {width:28px;height:28px;margin-right:7px}
+  .source {padding-left:8px;min-width:0}
+  .file-info {gap:3px}
+  .map-tools {gap:6px}
+  .map-tools .text-btn {font-size:11.5px}
+  .map-tools .seg button {padding-inline:8px}
+  #location {gap:6px}
+  #location input {width:53px}
+  #parameter-table td {font-size:11px;padding-inline:2px}
+}
+@media(max-height:800px) {
+  #parameter-panel {padding:0 10px 4px}
+  .parameter-head {min-height:28px}
+  #parameter-table th {padding-block:1px;font-size:11px}
+  #parameter-table td {padding-block:2px 0}
+  #parameter-table input[type=number] {height:23px}
+  body:not(.tiff-mode) .plots {grid-template-rows:minmax(0,1.09fr) minmax(0,1fr) auto;gap:8px}
+  .bg-tip:empty {display:none}
+}
+@media(max-height:700px) {
+  .panel-head {min-height:32px}
+  .trace-info,.hist-stats,.map-foot {min-height:29px}
+  .details-row .chart-stage {margin-bottom:2px}
+  .map-tools {min-height:28px}
+  .workspace {padding-block:6px;gap:6px}
+  .empty-map [data-icon] {display:none}
+  #controls {--gap:6px;--field-h:28px}
+  #controls .label {margin-bottom:3px}
+  #controls .seg button {min-height:25px}
+  #fit-fields #common-res {margin-bottom:0}
+  .bg-tip {font-size:11px}
+}
+
+/* Candidate inspection is independent of the persisted acceptance mask. */
+#candidate-controls {display:flex;align-items:center;gap:12px;padding:4px 11px;border-radius:7px;flex-wrap:wrap;
+  background:#fff;border:1px solid var(--edge);color:var(--second);font-size:12px}
+#candidate-controls.including:has(#mark-poor[aria-pressed=true]) {border-color:#e7c89d;background:#fffaed;color:#874612}
+#candidate-controls label,.trace-b,#d-body .trace-b {display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}
+#candidate-controls input,.trace-b input {width:14px;height:14px;flex:none}
+#candidate-counts {margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap}
+#candidate-controls label {font-weight:600}
+.trace-b,#d-body .trace-b {font-size:11.5px;color:#006e60}
+.trace-b input {accent-color:#008477}
+.candidate-tag,#parameter-state.failed,.map-foot .candidate-tag b {color:#914c13}
+#trace-candidate,.trace-info .candidate-tag {background:#fff2dc;border-radius:6px;padding:3px 6px;font-weight:600}
+#trace-candidate {margin-top:5px;font-size:12px;line-height:1.6}
+#parameter-table:not(.has-candidate) .component-issue {display:none}
+#parameter-table.has-candidate col.component-issue {width:20%}
+#parameter-table.has-candidate .component-issue {background:#fff7e9;color:#8c460c}
+#parameter-table td.component-issue {white-space:normal;overflow-wrap:anywhere;font:11.5px/1.25 "Segoe UI","Microsoft YaHei UI",sans-serif}
+#parameter-table.has-candidate td.flagged {color:#93420b;background:#ffe9c2}
+#parameter-panel:has(.has-candidate) #parameter-state {white-space:normal;line-height:1.35;font-size:11.5px}
+dialog.wide:has(#detail-candidate) {width:min(800px,95vw)}
+#dialog #detail-components td:last-child {max-width:160px}
+@container (max-width:700px){.decay .legend {display:none}}
+@container (max-width:550px){
+  .decay .panel-head h2 {display:none}
+  .decay .panel-head #trace-expand::after {content:'放大'}
+  .decay #trace-expand [data-icon] {display:none}
+  .decay .trace-actions .text-btn {padding-inline:4px}
+  .decay .trace-b {font-size:11px;gap:3px}
+}
+@media(max-width:1130px) {
+  #candidate-controls {font-size:11px;gap:8px}
+  #candidate-controls label {font-size:11.5px}
+  #parameter-table.has-candidate td:not(.component-issue) {font-size:10.5px}
+  #parameter-table.has-candidate td.component-issue {font-size:10.5px}
+  #parameter-table.has-candidate th {font-size:10.5px}
+}
+@media(max-width:1260px){
+  #candidate-controls{gap:7px}
+  #candidate-policy{display:none}
+  .parameter-head{gap:6px}
+  .parameter-head button{font-size:11px}
+}
+@media(max-height:735px) {
+  #candidate-controls {padding-block:2px}
+  body:has(#candidate-controls:not([hidden])) .workspace {gap:5px}
+}

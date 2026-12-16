@@ -15,7 +15,7 @@ import zipfile
 import numpy as np
 from PIL import Image
 
-from gui_smoke import download, wait_run, run
+from gui_smoke import diagnostics, download, legacy_setup, wait_run, run
 from pl1.examples import _archive
 
 
@@ -89,6 +89,7 @@ def exercise(page, tmp, screens):
     counts = synthetic(source)
     choose(source)
     wait_run(page, "/768")
+    page.click('#units [data-value="bin"]')
     assert page.input_value("#stop") == "512" and page.is_visible("#edge-use")
     assert page.is_visible("#file-notes")
     edge = point(lambda:page.click("#edge-use"))
@@ -98,9 +99,11 @@ def exercise(page, tmp, screens):
     assert not original["settings"]["occupied_stop"] and original["settings"]["stop"] == 512
     point(lambda: page.click("#edge-use"))
     t = point(lambda:page.click('#components [data-value="3"]'))
+    assert t["settings"]["model_choice"] == "strict"
+    t = legacy_setup(page, order=3)
     assert t["settings"]["model_choice"] == "bic" and t["values"]["used_components"] == 2
     assert "2/3" in page.inner_text(".chosen-order") and t["values"]["tau_3"] is None
-    page.click("#details")
+    diagnostics(page)
     assert page.locator("#order-table tbody tr").count() == 3
     assert "双指数" in page.inner_text("#order-table .winner")
     shot("01-model-comparison", 1366, 768)
@@ -108,13 +111,13 @@ def exercise(page, tmp, screens):
     assert t["settings"]["model_choice"] == "strict"
     assert t["values"]["used_components"] in [0, 3]
     assert t["values"]["status"] != 0 or t["values"]["max_relative_se"] > .5
-    page.click("#details")
+    diagnostics(page)
     t = point(lambda:page.click("#trial-choice"))
     assert t["values"]["used_components"] == 2
-    page.click("#details")
+    diagnostics(page)
     t = point(lambda:page.click("#trial-radius"))
     assert t["settings"]["radius"] == 2 and t["background_check"]["pixels"] == 25
-    page.click("#details")
+    diagnostics(page)
     t = point(lambda:page.click("#trial-radius"))
     assert t["settings"]["radius"] == 0 and t["background_check"]["pixels"] == 1
     page.click("#fit-map")
@@ -138,7 +141,7 @@ def exercise(page, tmp, screens):
     shot("07-mean-lifetime")
     t = point(lambda:page.click('#trace-source [data-value="map"]'))
     assert t["source"] == "map" and t["values"]["used_components"] == 2
-    page.click("#details")
+    diagnostics(page)
     assert not page.locator("#trial-choice").count() and "双指数" in page.inner_text("#order-summary")
     page.click("#d-close")
     with zipfile.ZipFile(download(page,tmp,"bundle")) as z:

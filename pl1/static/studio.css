@@ -1,0 +1,19 @@
+dialog.wide:has(#kinetics){width:min(775px,94vw)}
+#kinetics {font-size:13px;line-height:1.55}
+#kinetics [hidden]{display:none}
+.ks-head,.ks-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.ks-head{justify-content:space-between;border-bottom:1px solid #dde3ed;padding-bottom:9px}
+.ks-head span,.ks-meta,#ks-state{color:#596782}
+.ks-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 14px;margin:14px 0}
+.ks-grid label{display:grid;gap:4px;font-weight:550;font-size:12px;min-width:0}
+.ks-grid input,.ks-grid select{min-width:0;width:100%;height:32px}
+.ks-grid .double{grid-column:span 2}
+.ks-meta{align-self:end;font-size:12px}
+.ks-note{padding:10px 13px;background:#eef5fa;color:#314865;border-left:3px solid #517294}
+#ks-session,#ks-result{margin-top:16px;border-top:1px solid #dfe6ef;padding-top:12px}
+#ks-session summary{cursor:pointer;font-weight:600}
+#ks-preview{width:100%;height:auto}
+#ks-result table{width:100%;text-align:left}
+#ks-result th{background:#f0f3fa;padding:6px}
+@media(max-width:620px){.ks-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+

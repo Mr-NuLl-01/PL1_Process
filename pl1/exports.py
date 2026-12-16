@@ -10,6 +10,7 @@ import csv
 import json
 import math
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -165,12 +166,52 @@ def color_limits(array, valid=None, vmin=None, vmax=None):
 
 def color_lut(cmap="viridis"):
     """Return a new RGB uint8 lookup table, with index 0 at the low bound."""
-    if cmap not in _RAMPS:
-        raise ValueError(f"未知色板：{cmap}")
-    points = np.array([list(bytes.fromhex(c)) for c in _RAMPS[cmap].split()], dtype=float)
+    if not isinstance(cmap, str):
+        raise ValueError("色板名称无效")
+    reverse = cmap.startswith("reverse:")
+    name = cmap.removeprefix("reverse:")
+    if name.startswith("custom:"):
+        colors = name[7:].split(",")
+        if not 2 <= len(colors) <= 12 or not all(re.fullmatch(r"[0-9a-fA-F]{6}", c) for c in colors):
+            raise ValueError("自定义色板需要 2–12 个六位 RGB 色值")
+    elif name in _RAMPS:
+        colors = _RAMPS[name].split()
+    else:
+        raise ValueError("未知色板")
+    points = np.array([list(bytes.fromhex(c)) for c in colors], dtype=float)
     x = np.linspace(0, 255, len(points))
     lut = np.stack([np.interp(np.arange(256), x, channel) for channel in points.T], axis=1)
-    return np.floor(lut + 0.5).astype(np.uint8)
+    return np.floor((lut[::-1] if reverse else lut) + 0.5).astype(np.uint8)
+
+
+DEFAULT_BAD_COLOR = "#ff2d87"
+
+
+def markable(key):
+    """Only a continuous result layer is eligible for the map annotation."""
+    from .fit import categories
+    name = key.removeprefix("delta__")
+    return not (name.startswith("reference__") or name in ("warning_flags", "intensity")
+                or categories(name))
+
+
+def marker_mask(mask, shape, color):
+    """Reject misregistered or non-binary annotations, independently of data validity."""
+    if mask is None:
+        return None
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise ValueError("异常候选颜色应为 #RRGGBB。")
+    a = np.asarray(mask)
+    if (a.shape != shape or a.dtype.kind not in "buif" or
+            (a.dtype.kind != "b" and not ((a == 0) | (a == 1)).all())):
+        raise ValueError("异常候选标记应为同尺寸的二值图。")
+    return a.astype(bool, copy=False)
+
+
+def mark_info(meta, mask, color):
+    if mask is not None:
+        meta.update(mark_bad=True, bad_color=color, marked_pixels=int(np.count_nonzero(mask)),
+                    marker_source="candidate_mask", marker_scope="display only; underlying values unchanged")
 
 
 def _rgba(a, lut, lo, hi):
@@ -280,7 +321,8 @@ def _pitch(pixel_size_um):
 
 def export_array(path, array, *, valid=None, normalize=False, units="", cmap="viridis",
                  vmin=None, vmax=None, label="", pixel_size_um=None, categories=None,
-                 frame_index_0based=None, frame_count=None):
+                 frame_index_0based=None, frame_count=None, candidate_policy=None,
+                 bad_mask=None, bad_color=DEFAULT_BAD_COLOR):
     """Export raw/normalized values (TIFF or CSV) or a labeled presentation PNG."""
     path = Path(path)
     ext = path.suffix.lower()
@@ -298,6 +340,12 @@ def export_array(path, array, *, valid=None, normalize=False, units="", cmap="vi
         "normalized": bool(normalize), "source_min": bounds[0], "source_max": bounds[1],
         "source_units": str(units),
     }
+    if candidate_policy is not None:
+        meta["candidate_policy"] = candidate_policy
+        # valid_count in PL1-map/1 refers to finite matrix values, including
+        # categorical maps. Keep it compatible and name fit validity separately.
+        meta["finite_count"] = meta["valid_count"]
+        meta["accepted_fit_count"] = candidate_policy["valid"]
     if frame_index_0based is not None or frame_count is not None:
         if (type(frame_index_0based) is not int or type(frame_count) is not int
                 or not 0 <= frame_index_0based < frame_count):
@@ -336,7 +384,9 @@ def export_array(path, array, *, valid=None, normalize=False, units="", cmap="vi
                     {"code": k, "label": code_labels[k], "pixels": int(tally.get(k, 0))}
                     for k in codes
                 ]
-            _save_png(temp, a, meta, cmap, *_limits(a, vmin, vmax))
+            marked = marker_mask(bad_mask, a.shape, bad_color)
+            mark_info(meta, marked, bad_color)
+            _save_png(temp, a, meta, cmap, *_limits(a, vmin, vmax), bad_mask=marked)
         else:
             with np.errstate(over="ignore", under="ignore"):
                 f32 = a.astype(np.float32)
@@ -351,7 +401,7 @@ def export_array(path, array, *, valid=None, normalize=False, units="", cmap="vi
     return path
 
 
-def _font(size, bold=False, cjk=False):
+def _font(size, bold=False, cjk=False, family=None):
     # Windows YaHei handles labels in Chinese. Files are read locally only.
     fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     asian = [
@@ -363,6 +413,12 @@ def _font(size, bold=False, cjk=False):
     latin = [fonts / ("segoeuib.ttf" if bold else "segoeui.ttf"),
              fonts / ("arialbd.ttf" if bold else "arial.ttf"),
              "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"]
+    names = {"Arial": ("arial.ttf", "arialbd.ttf"),
+             "Times New Roman": ("times.ttf", "timesbd.ttf"),
+             "Segoe UI": ("segoeui.ttf", "segoeuib.ttf"),
+             "Microsoft YaHei": ("msyh.ttc", "msyhbd.ttc")}
+    if family in names:
+        latin.insert(0, fonts / names[family][int(bool(bold))])
     for candidate in (asian + latin if cjk else latin + asian):
         try:
             return ImageFont.truetype(str(candidate), size)
@@ -388,7 +444,7 @@ def _fit_text(draw, value, font, max_width):
     return text + "..."
 
 
-def _save_png(path, a, meta, cmap, lo, hi):
+def _save_png(path, a, meta, cmap, lo, hi, *, bad_mask=None):
     """Nearest-neighbor map and axes. Pixel centers start at zero, y down."""
     h, w = a.shape
     calibrated = meta["pixel_size_um"] is not None
@@ -421,7 +477,7 @@ def _save_png(path, a, meta, cmap, lo, hi):
         class_width = min(440, max(100, math.ceil(widest)))
         right = 410 + class_width
     width = max(1320, left + pw + right)
-    height = 172 + cb_h + 200
+    height = 172 + cb_h + 200 + (48 if meta.get("marked_pixels") else 0)
     x0, y0 = left + (width - left - pw - right) // 2, 172 + (cb_h - ph) // 2
     x1, y1 = x0 + pw, y0 + ph
     cb_x, cb_y, cb_w = x1 + 70, 172, 45
@@ -433,6 +489,8 @@ def _save_png(path, a, meta, cmap, lo, hi):
         draw.text((x, y), value, font=font, fill=color, anchor=anchor)
 
     title = meta["label"] or "Photon map"
+    if (meta.get("candidate_policy") or {}).get("engine") == "iss":
+        title = "ISS Tail Fitting  /  " + title
     if meta["normalized"]:
         title += "  /  min–max"
     size_label = f"{w} × {h} px"
@@ -442,7 +500,10 @@ def _save_png(path, a, meta, cmap, lo, hi):
     draw.line((50, 109, width - 50, 109), guide, width=2)
 
     lut = color_lut(cmap)
-    rgba = Image.fromarray(_rgba(a, lut, lo, hi)).resize((pw, ph), Image.Resampling.NEAREST)
+    colors = _rgba(a, lut, lo, hi)
+    if bad_mask is not None:
+        colors[bad_mask] = [*bytes.fromhex(meta["bad_color"][1:]), 255]
+    rgba = Image.fromarray(colors).resize((pw, ph), Image.Resampling.NEAREST)
     checker = Image.new("RGB", (24, 24), "#F2F5F7")
     block = ImageDraw.Draw(checker)
     block.rectangle((0, 0, 11, 11), "#D4DDE5")
@@ -500,6 +561,10 @@ def _save_png(path, a, meta, cmap, lo, hi):
               f"{invalid:,} invalid   /   {low:,} below scale   /   {high:,} above scale")
     text(88, height - 38, footer, font=caption_font, color=gray)
     text(width - 50, height - 38, cmap, "rm", caption_font, gray)
+    if meta.get("marked_pixels"):
+        draw.rectangle((50, height-108, 74, height-84), fill=meta["bad_color"], outline=guide)
+        text(88, height-96, f"Rejected candidates marked: {meta['marked_pixels']:,}",
+             font=caption_font, color=gray)
 
     info = PngImagePlugin.PngInfo()
     meta.update(cmap=cmap, vmin=lo, vmax=hi, below=low, above=high, invalid="checkerboard",

@@ -1,9 +1,12 @@
 /* TRPL: explicit parameter transfer and local perturbations. Never run a map
  * or choose an order by agreement with a reference image from this dialog. */
+import {resizeStarts} from './workbench.js';
 // Merely a placeholder for manual edits. The solver uses the actual support.
-export function nominalStart(ws,mode,r){
+export const independentGate=mode=>['raw_peak','group_peak','pulse','near_reference'].includes(mode);
+export function nominalStart(ws,mode,r,offset=0){
   const last=ws.defaults.stop-1;
   if(ws.peak<0)return last;
+  if(independentGate(mode))return Math.max(ws.meta.active_bins?.[0]??0,Math.min(last,ws.peak+offset));
   const t=mode==='local_aligned'?(Math.floor(ws.peak/r)+1)*r:ws.peak+(mode==='local_peak'?0:r);
   return Math.min(last,t);
 }
@@ -17,7 +20,8 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
   modal('选窗与对照', `<section id="protocol-panel">
     <div class="pt-tools">
       <span>${roi?'矩形选区':('X '+x+' · Y '+y)}　/　${ws.n} 道　/　${num(ws.dt*1000,6)} ps　/　有效 [${lo}, ${hi})</span>
-      <span><button id="p-sparse" class="text-btn">少光子试配</button>
+      <span><button id="p-science" class="text-btn" title="单像素 Poisson，在同一拟合窗比较单指数和双指数">单/双指数科学预设</button>
+      <button id="p-sparse" class="text-btn">少光子试配 · 3 × 3</button>
       <button id="p-read" class="text-btn">读取配方</button>
       <button id="p-save" class="text-btn">保存配方</button></span>
       <input id="p-file" type="file" accept=".json" hidden>
@@ -32,11 +36,8 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
           <label>时间分辨率<select id="p-rebin">${ws.resolutions.map(({res,rebin})=>opt(rebin,res+' 道 · ×'+rebin)).join('')}</select></label>
           <label>空间求和<select id="p-radius">${[0,1,2,3,4].map(r=>opt(r,r?(2*r+1)+' × '+(2*r+1):'单像素')).join('')}</select></label>
         </div>
-        <label>区间<select id="p-gate">
-          <option value="manual">手动 · 共用区间</option><option value="local_after">逐点峰后</option>
-          <option value="local_aligned">逐点峰后 · 按整组</option>
-          <option value="local_peak">逐点峰道</option><option value="shared">全图峰后</option>
-        </select></label>
+        <label>区间<select id="p-gate">${document.getElementById('gate-mode').innerHTML}</select></label>
+        <div id="p-search" class="hint"></div>
         <div class="row">${pair('first','T₁ · 含')}${pair('last','T₂ · 不含')}
           <label>单位<select id="p-unit"><option value="1">原生道</option><option value="group">组号</option></select></label>
         </div>
@@ -77,13 +78,17 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
   const r=()=>+$('rebin').value;
   const refresh=()=>{
     const compare=$('project').checked, weighted=$('loss').value==='measured_wls';
+    const constrained=base.tau_init?.length||base.amp_init?.length||base.amp_min!=null||base.amp_max!=null;
+    $('project').disabled=$('science').disabled=$('sparse').disabled=!!constrained;
     const fixed=$('bg').value==='fixed';
     $('bline').hidden=!fixed;$('value').disabled=!fixed;
     $('gate').disabled=compare;
     if(compare)$('gate').value='manual';
-    $('bic').disabled=compare||weighted||$('order').value==='1';
+    $('bic').disabled=!!constrained||compare||weighted||$('order').value==='1';
     if($('bic').disabled)$('bic').checked=false;
     $('first').disabled=$('gate').value!=='manual';
+    $('search').hidden=!independentGate($('gate').value);
+    $('search').textContent=`寻峰 [${base.peak_start??lo}, ${base.peak_stop??hi}) · 组宽 ${base.peak_rebin??r()} · 偏移 ${base.peak_offset??0} · 参考 ±${base.reference_radius??16} 道。可在主界面调整。`;
     const [a,b]=raw();
     $('first').min=Math.ceil(lo/scale);$('first').max=Math.floor((hi-1)/scale);
     $('last').min=Math.ceil((lo+1)/scale);$('last').max=Math.floor(hi/scale);
@@ -92,7 +97,8 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
       !Number.isFinite(a+b)?'请输入整数区间':
       `道 [${a}, ${b}) · ${aligned?('组 ['+(a/r())+', '+(b/r())+')'):'未对齐整组'}`;
     $('fixed').textContent='阈值 '+base.min_counts+' · τ 范围 '+(base.tau_min_ns??'自动')+'–'+(base.tau_max_ns??'自动')+' ns'+
-      ($('bg').value==='reference'?' · 暗窗 ['+base.background_start+', '+base.background_stop+')':'');
+      ($('bg').value==='reference'?' · 暗窗 ['+base.background_start+', '+base.background_stop+')':'')+
+      (constrained?'。沿用手填初值、Fix 或振幅范围。需要自动选阶或外推请先恢复自动初值并清除振幅范围。':'');
     $('explanation').textContent=weighted?
       '实测加权适合高计数对照。每组残差平方除以 max(实测, 1)，零计数也参与。固定阶数，不用 Poisson BIC。':
       'Poisson 直接按计数拟合。缺少独立暗场时，先联合估计 B。峰前可能留有上个脉冲的慢尾，最后几组也不一定是暗场。';
@@ -117,9 +123,10 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
     refresh();
     if(!box.reportValidity())throw new Error('请先填完左边的数值。');
     const [first,last]=raw(), mode=$('gate').value, bg=$('bg').value;
-    const start=mode==='manual'?first:nominalStart(ws,mode,r());
+    const peak_offset=independentGate(mode)?base.peak_offset??0:0;
+    const start=mode==='manual'?first:nominalStart(ws,mode,r(),peak_offset);
     if($('project').checked && (start%r()||last%r()))throw new Error('对照层需要完整时间组。请先对齐或手动输入组号。');
-    return {...base, start, stop:last, rebin:r(), gate_mode:mode,
+    return {...base,...resizeStarts(base,+$('order').value),start,stop:last,rebin:r(),gate_mode:mode,peak_offset,
       occupied_stop:!!base.occupied_stop&&last===base.stop,
       loss:$('loss').value, components:+$('order').value, radius:+$('radius').value,
       model_choice:$('bic').checked?'bic':'strict', export_axis:$('project').checked,
@@ -145,13 +152,20 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
     link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
   }
   fill(base);
+  $('science').onclick=()=>{
+    try{
+      const cfg=collect();
+      fill({...cfg,components:2,model_choice:'bic',loss:'poisson',export_axis:false,radius:0});
+      notify('Poisson · 同窗单/双指数 BIC，保留门和背景设置。'+(roi?'当前选区仍求和。':'单像素 1 × 1。'));
+    }catch(err){notify(err.message,true);}
+  };
   $('sparse').onclick=()=>{
     // Do not turn an inferred zero-padding edge into a confirmed endpoint,
     // or let a hand-entered or confirmed right cutoff drift as a side effect.
     const end=raw()[1], keep=Number.isInteger(end)&&end>lo&&end<=hi;
     if(!keep)return notify('请先核对 T₂。',true);
     fill({...ws.defaults,backend:base.backend,gate_mode:'local_aligned',components:3,
-          model_choice:'bic',radius:1,max_iter:160,stop:end,
+          model_choice:'bic',loss:'poisson',radius:1,max_iter:160,stop:end,
           occupied_stop:!!base.occupied_stop&&end===base.stop});
     notify('仅试配：联合 B，峰后按整组，BIC 选 1–3 阶。保留 T₂，其他参数回到推荐值。'+
            (roi?' 矩形选区仍按选区求和。':' 3 × 3 会混入邻像素。'));
@@ -206,22 +220,22 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
     const result=await request('sensitivity',{settings,point:app.point});
     if(!ok())return;
     report=result;
-    const first=result.rows[0], held=result.rows.find(z=>z.prediction)?.prediction;
+    const first=result.rows[0], held=result.rows.find(z=>z.prediction)?.prediction,h=result.holdout;
     const projected=settings.export_axis;
     const f=(value,n=5)=>value==null?'—':num(value,n);
     const html=result.rows.map(z=>{
-      const cols=[z.label,'['+z.start+', '+z.stop+')',z.used_components??'—',
+      const cols=[z.label,'['+z.start+', '+z.stop+')',z.rebin,z.used_components??'—',
         f(z.tau_common),f(z.background),...(projected?[f(z.tau_export_int)]:[]),f(z.wls_reduced??z.quality,4)];
       return z.valid?'<tr>'+cols.map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>':
-        `<tr><td>${esc(cols[0])}</td><td>${esc(cols[1])}</td><td colspan="${cols.length-2}" class="pt-fail">${esc(z.reason)}</td></tr>`;
+        `<tr><td>${esc(cols[0])}</td><td>${esc(cols[1])}</td><td>${esc(z.rebin)}</td><td colspan="${cols.length-3}" class="pt-fail">${esc(z.reason)}</td></tr>`;
     }).join('');
     const leverage=projected&&first.valid?
       `<p class="hint">外推前后快慢分量相对振幅变化 ${f(first.origin_decades,3)} 个数量级，外推寿命局部标准误 ${f(first.tau_export_se,3)} ns。对分量不稳、贴边的解应另查。</p>`:'';
-    const badges=[['本点峰道',result.local.peak??'—'],[settings.gate_mode==='shared'?'全段全图峰道':'T₂ 前全图峰道',result.shared.peak??'—'],
+    const badges=[['实际 T₁',first.start],['本点支持峰',result.local.peak??'—'],
       ['共同起点',result.common_start??'—'],['计数 <5 的组数',first.valid?first.low_groups+'/'+first.n_groups:'—']];
     const metrics=badges.map(([k,v])=>`<span><small>${esc(k)}</small><b>${esc(v)}</b></span>`).join('');
     $('summary').innerHTML=`<div class="pt-metrics">${metrics}</div>
-      <table class="pt-table"><thead><tr><th>试算</th><th>原生区间</th><th>阶</th><th>同起点 τᵢ</th><th>B / 道</th>
+      <table class="pt-table"><thead><tr><th>试算</th><th>原生区间</th><th>组宽</th><th>阶</th><th>同起点 τᵢ</th><th>B / 道</th>
       ${projected?'<th>外推 τ</th>':''}<th title="按该行拟合目标，分别为 Poisson D 或实测加权残差平方和除以自由度。不可跨目标比较大小。">目标 / ν</th></tr></thead>
       <tbody>${html}</tbody></table>
       <p class="hint">寿命单位 ns。τᵢ 向后换算到共同起点，B 是 ${result.pixels} 像素合计。不同区间、不同目标的末列不能直接比大小。</p>
@@ -229,6 +243,10 @@ export function openProtocol({app, modal, post, dialog, apply, num, htmlEscape})
       ${first.valid&&(first.max_relative_se>=.5||projected&&first.tau_export_se>=.5*first.tau_export_int)?
         '<div class="note warn">有分量或外推值的局部标准误已达到估计值的一半。先看实测范围内的残差，再比低一阶或邻域；不要只凭外推值下结论。</div>':''}
       ${held?`<div class="pt-held">留出的 [${held.start}, ${held.stop}) 道：实测 <b>${f(held.measured,8)}</b>，由前段预测 <b>${f(held.predicted,7)}</b>，差 ${f(held.difference)} 光子。</div>`:''}
+      ${h?`<div id="p-holdout" class="${h.valid?'pt-held':'note warn'}">光子留出 80/20 · 种子 ${esc(h.seed)} · ${h.valid?
+        `训练拟合有效，窗口 [${h.start}, ${h.stop})，训练 ${f(h.train_counts,9)} 光子。留出实测 <b>${f(h.test_counts,9)}</b>，预测 <b>${f(h.expected,7)}</b>，偏差 D = ${f(h.deviance)}（${h.groups} 组）。`:
+        `训练拟合不可用 · ${esc(h.reason)}`} 固定当前选点和设置。若启用自动寻峰或择阶，仅使用训练光子。此项为内部预测检查。</div>`:''}
+      <p class="hint">三次拆分，训练集实际阶数 / T₁　${result.photon_splits.map(z=>z.valid?z.order+' 阶 / '+z.start:'无有效解').join('　·　')}。拆分复用原始光子，仅供稳定性检查。</p>
       ${result.pooled_reference?.drift||result.pre?.pooled_drift||result.late?.pooled_drift?
         `<div class="note warn">逐像素只计一次，整帧${[result.pooled_reference?.drift?'参考暗窗':'',result.pre?.pooled_drift?'峰前':'',result.late?.pooled_drift?'末段':''].filter(Boolean).join('、')}仍有趋势。不要直接当作暗场。峰前也可能有上一周期的余辉。</div>`:''}
       <div class="dual pt-save"><small>峰前均值 ${f(result.pre?.mean)} · 末段均值 ${f(result.late?.mean)} / 道</small>

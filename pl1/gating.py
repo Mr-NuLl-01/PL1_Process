@@ -7,7 +7,8 @@ import numpy as np
 
 from . import fit
 
-MODES = ("local_after", "local_aligned", "local_peak", "shared", "manual")
+INDEPENDENT = ("raw_peak", "group_peak", "near_reference", "pulse")
+MODES = ("local_after", "local_aligned", "local_peak", "shared", "manual") + INDEPENDENT
 
 
 def automatic_start(peak, rebin, mode):
@@ -75,7 +76,65 @@ def supported_peak(histograms, active, cancel=None, *, stop=None):
     return peaks.reshape(shape)
 
 
-def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
+def peak_grid(data, search, width):
+    """Absolute ADC grid clipped to search support, no fictitious padding."""
+    lo, hi = search
+    left = np.r_[lo, np.arange((lo//width+1)*width, hi, width)]
+    grouped = np.add.reduceat(data[..., lo:hi], left-lo, axis=-1, dtype=np.float64)
+    return left, grouped
+
+
+def peak_maps(data, search, width, reference, cancel=None):
+    lo, hi = search
+    shape = data.shape[:-1]
+    n = int(np.prod(shape))
+    out = {k: np.empty(n) for k in ("raw_peak_bin", "peak_ties", "group_peak_bin")}
+    # Bound peak memory separately from the solver and spatial tiling.
+    batch = max(1, 1048576 // (hi-lo))
+    for a in range(0, n, batch):
+        fit._check(cancel)
+        ix = np.arange(a, min(n, a+batch))
+        rows = data[np.unravel_index(ix, shape)] if shape else data[None, :]
+        y = rows[:, lo:hi]
+        maximum = y.max(-1)
+        left, groups = peak_grid(rows, search, width)
+        out["raw_peak_bin"][ix] = np.where(maximum > 0, lo+y.argmax(-1), np.nan)
+        out["peak_ties"][ix] = np.where(maximum > 0, (y == maximum[:, None]).sum(-1), 0)
+        out["group_peak_bin"][ix] = np.where(maximum > 0, left[groups.argmax(-1)], np.nan)
+    out = {k: v.reshape(shape) for k, v in out.items()}
+    pulse = supported_peak(data, search, cancel)
+    out["pulse_peak_bin"] = np.where(pulse >= 0, pulse, np.nan)
+    out["reference_peak_bin"] = np.full(shape, float(reference) if reference >= 0 else np.nan)
+    return out
+
+
+def locate(data, mode, maps, search, reference, radius):
+    if mode == "near_reference":
+        lo, hi = max(search[0], reference-radius), min(search[1], reference+radius+1)
+        if reference < 0 or hi <= lo:
+            return np.full(data.shape[:-1], -1, dtype=int)
+        y = data[..., lo:hi]
+        return np.where(y.max(-1) > 0, y.argmax(-1)+lo, -1)
+    key = {"pulse": "pulse_peak_bin", "group_peak": "group_peak_bin", "raw_peak": "raw_peak_bin"}[mode]
+    return np.nan_to_num(maps[key], nan=-1).astype(int)
+
+
+def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None, *, settings=None):
+    search = settings.search(active) if settings else active
+    width = (settings.peak_rebin if settings else None) or cfg.rebin
+    maps = peak_maps(data, search, width, global_peak, cancel)
+    override = None
+    if mode in INDEPENDENT:
+        override = locate(data, mode, maps, search, global_peak, settings.reference_radius)
+    solved = _solve(data, cfg, mode, active, global_peak, progress, cancel, override,
+                    settings.peak_offset if settings else 0)
+    solved.maps.update(maps)
+    if mode == "manual":
+        solved.maps["gate_start"] = np.full(data.shape[:-1], float(cfg.start))
+    return solved
+
+
+def _solve(data, cfg, mode, active, global_peak, progress, cancel, override, offset):
     """Bucket equal starts so CPU/CUDA both solve groups, not pixel loops."""
     if mode == "manual":
         return fit.fit_map(data, cfg, progress, cancel)
@@ -87,19 +146,23 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
             raise RuntimeError(reason)
     shape = data.shape[:-1]
     n = int(np.prod(shape))
-    if mode == "shared":
+    if override is not None:
+        peaks = override.reshape(-1)
+    elif mode == "shared":
         peaks = np.full(n, global_peak, dtype=np.int64)
     else:
         peaks = supported_peak(data, active, cancel, stop=cfg.stop).reshape(-1)
-    starts = automatic_start(peaks, cfg.rebin, mode)
+    starts = peaks + offset if override is not None else automatic_start(peaks, cfg.rebin, mode)
     # A failed detection or late peak must not jump to the beginning of
     # acquisition. Only manual mode can select an arbitrary interval.
-    usable = (peaks >= 0) & (starts + (cfg.minimum_groups - 1)*cfg.rebin < cfg.stop)
+    usable = (peaks >= 0) & (starts >= active[0]) & (starts + (cfg.minimum_groups - 1)*cfg.rebin < cfg.stop)
     overlap = np.zeros(n, dtype=bool)
     if cfg.background_width:
         overlap = usable & (cfg.background_start < cfg.stop) & (cfg.background_stop > starts)
         usable &= ~overlap
-    result = fit._empty(n, cfg.components, cfg.model_choice, cfg.loss)
+    result = fit._empty(n, cfg.components, cfg.model_choice, cfg.loss,
+                        manual=cfg.manual_parameters)
+    candidates = fit.empty_candidates(n, cfg)
     result["peak_bin"] = np.where(peaks >= 0, peaks, np.nan)
     result["gate_start"] = np.where(usable, starts, np.nan)
     result["status"].fill(9)
@@ -135,6 +198,8 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
                 done += len(index)
                 for name, values in solved.maps.items():
                     result[name][index] = values
+                for name, values in solved.candidates.items():
+                    candidates[name][index] = values
                 if solved.backend not in backends:
                     backends.append(solved.backend)
                 if solved.note and solved.note not in notes:
@@ -143,4 +208,5 @@ def apply(data, cfg, mode, active, global_peak, progress=None, cancel=None):
         notes.append("自动峰门不可用，未运行数值求解；请检查计数、峰位与时间窗。")
     fit._check(cancel)
     return fit.MapResult({k: v.reshape(shape) for k, v in result.items()},
-                         "+".join(backends) or "none", " / ".join(notes))
+                         "+".join(backends) or "none", " / ".join(notes),
+                         candidates={k: v.reshape(shape) for k, v in candidates.items()})

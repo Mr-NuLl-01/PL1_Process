@@ -52,8 +52,8 @@ def _format(fmt, dpi):
 
 
 @lru_cache(maxsize=36)
-def _font(size, bold, cjk):
-    return exports._font(size, bold, cjk)
+def _font(size, bold, cjk, family=None):
+    return exports._font(size, bold, cjk, family)
 
 
 def _face(text, size, bold=False):
@@ -72,14 +72,12 @@ def _hex(rgb):
     return "#" + bytes(rgb).hex()
 
 
-def _svg_data(parent, indices, lut, x, y, w, h):
-    """Group exact, equal-color horizontal runs; index 256 means no data."""
+def _svg_data(parent, indices, rgba, x, y, w, h):
+    """Group horizontal runs exactly. 256 is missing, 257 is an annotation."""
     ny, nx = indices.shape
     runs = ny + np.count_nonzero(indices[:, 1:] != indices[:, :-1])
     if runs > _VECTOR_RUN_LIMIT:
         # Single lossless native-grid bitmap, not a rasterization of the figure.
-        rgba = np.zeros((257, 4), dtype=np.uint8)
-        rgba[:256, :3], rgba[:256, 3] = lut, 255
         stream = io.BytesIO()
         Image.fromarray(rgba[indices]).save(stream, format="PNG")
         link = "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
@@ -89,7 +87,7 @@ def _svg_data(parent, indices, lut, x, y, w, h):
             "style": "image-rendering:pixelated", "xlink:href": link,
         })
         return "lossless-png"
-    paths = [[] for _ in range(256)]
+    paths = [[] for _ in range(len(rgba))]
     for row, colors in enumerate(indices):
         start = 0
         for stop in [*(np.flatnonzero(colors[1:] != colors[:-1]) + 1).tolist(), nx]:
@@ -101,14 +99,17 @@ def _svg_data(parent, indices, lut, x, y, w, h):
     parent.set("shape-rendering", "crispEdges")
     for k, subpaths in enumerate(paths):
         if subpaths:
-            ET.SubElement(parent, "path", id=f"lut-{k}", fill=_hex(lut[k]), d="".join(subpaths))
+            ET.SubElement(parent, "path", id="bad-candidates" if k==257 else f"lut-{k}",
+                          fill=_hex(rgba[k,:3]), d="".join(subpaths))
     return "vector-runs"
 
 
 class _Picture:
     """Geometry in layout points (1/300 inch). Text stays editable in SVG."""
 
-    def __init__(self, width, height, fmt, dpi, meta):
+    def __init__(self, width, height, fmt, dpi, meta, *, family=None, line_scale=1.):
+        self.family = family
+        self.line_scale = line_scale
         self.meta = meta
         self.svg = fmt == "svg"
         self.dpi = dpi
@@ -120,7 +121,7 @@ class _Picture:
                 "viewBox": f"0 0 {width} {height}",
                 "width": _number(width / 300 * 25.4) + "mm",
                 "height": _number(height / 300 * 25.4) + "mm",
-                "font-family": _FONT_FAMILY, "fill": _INK,
+                "font-family": (family+", " if family else "")+_FONT_FAMILY, "fill": _INK,
             })
             self.node = self.root
             self.metadata = ET.SubElement(self.root, "metadata")
@@ -149,6 +150,7 @@ class _Picture:
                                 fill=color)
 
     def line(self, x1, y1, x2, y2, color=_INK, width=3):
+        width = width*self.line_scale
         if self.svg:
             ET.SubElement(self.node, "line", x1=_number(x1), y1=_number(y1),
                           x2=_number(x2), y2=_number(y2), stroke=color,
@@ -173,7 +175,7 @@ class _Picture:
                              "stroke-linejoin": "round", "paint-order": "stroke fill"})
             ET.SubElement(self.node, "text", attrs).text = text
             return
-        font = _face(text, self.p(size), bold)
+        font = _font(max(1, self.p(size)), bold, any(ord(c) > 0x2fff for c in text), self.family)
         if vertical:
             l, t, r, b = font.getbbox(text)
             glyphs = Image.new("RGBA", (r-l+4, b-t+4))
@@ -185,7 +187,28 @@ class _Picture:
             self.draw.text((self.p(x), self.p(y)), text, fill=color, font=font, anchor=anchor,
                            stroke_width=max(1, self.p(3)) if halo else 0, stroke_fill="#081220")
 
-    def map(self, a, lut, box, lo, hi):
+    def dot(self, x, y, radius, color):
+        if self.svg:
+            ET.SubElement(self.node, "circle", cx=_number(x), cy=_number(y),
+                          r=_number(radius), fill=color)
+        else:
+            self.draw.ellipse(tuple(self.p(v) for v in (x-radius, y-radius, x+radius, y+radius)),
+                              fill=color)
+
+    def curve(self, points, color, width):
+        if len(points) < 2:
+            if points:
+                self.dot(*points[0], width, color)
+            return
+        if self.svg:
+            coords = " ".join(f"{_number(x)},{_number(y)}" for x, y in points)
+            ET.SubElement(self.node, "polyline", points=coords, stroke=color, fill="none",
+                          **{"stroke-width": _number(width), "stroke-linejoin": "round"})
+        else:
+            self.draw.line([(self.p(x), self.p(y)) for x,y in points],
+                           fill=color, width=max(1, self.p(width)), joint="curve")
+
+    def map(self, a, lut, box, lo, hi, *, bad_mask=None, bad_color=exports.DEFAULT_BAD_COLOR):
         self.group("map")
         x, y, w, h = box
         good = np.isfinite(a)
@@ -199,16 +222,22 @@ class _Picture:
         a += .5
         indices = a.astype(np.uint16)
         indices[~good] = 256
+        colors = np.zeros((258, 4), dtype=np.uint8)
+        colors[:256, :3], colors[:256, 3] = lut, 255
+        if bad_mask is not None:
+            # Mark only after calculating the native palette indices. An
+            # excluded estimate can still have a replayable candidate at XY.
+            colors[257] = [*bytes.fromhex(bad_color[1:]), 255]
+            indices[bad_mask] = 257
+            exports.mark_info(self.meta, bad_mask, bad_color)
         if self.svg:
-            self.meta["encoding"] = _svg_data(self.node, indices, lut, x, y, w, h)
+            self.meta["encoding"] = _svg_data(self.node, indices, colors, x, y, w, h)
             self.meta["map_box_xywh"] = list(box)
         else:
             left, top = self.p(x), self.p(y)
             width, height = self.p(x+w)-left, self.p(y+h)-top
             if width < a.shape[1] or height < a.shape[0]:
                 raise ValueError("输出网格过小，无法保留所有像素。")
-            colors = np.zeros((257, 4), dtype=np.uint8)
-            colors[:256, :3], colors[:256, 3] = lut, 255
             pixels = Image.fromarray(colors[indices])
             self.image.paste(pixels.resize((width, height), Image.Resampling.NEAREST), (left, top))
             self.meta["encoding"] = "nearest"
@@ -345,7 +374,8 @@ def _colorbar(pic, x, y, h, lut, ticks, title, label_width, categories):
 def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, vmax=None,
                normalized=False, title="", colorbar_title=None, axes=True, colorbar=True,
                colorbar_only=False, pixel_size_um=None, scale_bar=False, scale_um=None,
-               crop=None, dpi=300, units="", categories=None):
+               crop=None, dpi=300, units="", categories=None, candidate_policy=None,
+               bad_mask=None, bad_color=exports.DEFAULT_BAD_COLOR):
     """Render a presentation map to bytes; pass an unnormalized native Y,X matrix.
 
     Full-map normalization and automatic limits precede cropping. A standalone
@@ -356,10 +386,15 @@ def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, 
     key, units, title = _text(key), _text(units), _text(title)
     label = (_auto_title(key, units, normalized) if colorbar_title is None
              else _text(colorbar_title))
+    if candidate_policy and candidate_policy.get("engine") == "iss" and label and not colorbar_only:
+        label = "ISS  /  " + label
     lut = exports.color_lut(cmap)
     a = exports.normalize_map(array) if normalized else exports._masked(array)
     bounds = _crop(crop, a.shape)
     x0, y0, x1, y1 = bounds
+    marked = None if colorbar_only else exports.marker_mask(bad_mask, a.shape, bad_color)
+    if marked is not None:
+        marked = marked[y0:y1+1, x0:x1+1]
     if categories is not None:
         if normalized or not isinstance(categories, dict) or not 2 <= len(categories) <= 16:
             raise ValueError("类别色标须为 2 至 16 种离散值，不可归一化。")
@@ -387,6 +422,8 @@ def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, 
     meta = dict(schema="PL1-figure/2", key=key, cmap=cmap, vmin=lo, vmax=hi,
                 normalized=bool(normalized), units="1" if normalized else units,
                 colorbar_title=label if colorbar or colorbar_only else None)
+    if candidate_policy is not None:
+        meta["candidate_policy"] = candidate_policy
     tick_width = max(_length(value) for _, value in ticks)
     cb_width = 86 + tick_width + (108 if label else 0)
     cb_min = max(360, _length(label, 39) + 64, 72 * len(ticks))
@@ -419,9 +456,13 @@ def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, 
     if colorbar:
         right = max(right, 64) + cb_width + 40
         top = max(top, 36)
-    fig_w = max(left+pw+right, _length(title, 48, True)+64 if title else 0, 250 if axes else 0)
+    marker_caption = ""
+    if marked is not None and marked.any() and (axes or colorbar):
+        marker_caption = f"Rejected candidates marked: {int(marked.sum()):,}"
+    fig_w = max(left+pw+right, _length(title, 48, True)+64 if title else 0, 250 if axes else 0,
+                _length(marker_caption, 30)+96 if marker_caption else 0)
     x = left + (fig_w-left-pw-right)//2
-    band = 112 if title else 0
+    band = (112 if title else 0) + (58 if marker_caption else 0)
     y = top + band + (body_h-ph-base)//2
     pic = _Picture(fig_w, top + band + body_h + (36 if colorbar else 0), fmt, dpi, meta)
     meta.update(crop_xyxy=list(bounds), title=title, axes=bool(axes), colorbar=bool(colorbar),
@@ -431,8 +472,12 @@ def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, 
     if title:
         pic.group("title")
         pic.text(fig_w/2, 58, title, 48, bold=True)
+    if marker_caption:
+        pic.group("candidate-key")
+        pic.rect(24, band-40, 25, 25, bad_color)
+        pic.text(64, band-28, marker_caption, 30, anchor="start")
     box = (x, y, pw, ph)
-    pic.map(a, lut, box, lo, hi)
+    pic.map(a, lut, box, lo, hi, bad_mask=marked, bad_color=bad_color)
     if axes:
         pic.group("axes")
         coord = "µm" if pitch else "px"
@@ -456,7 +501,7 @@ def render_map(array, *, fmt="png", key="intensity", cmap="viridis", vmin=None, 
 
 
 def render_histogram(histogram, *, fmt="png", title="", units="", dpi=300, cmap="viridis",
-                     vmin=None, vmax=None, ylabel="Pixels", ymax=None, xlabel=""):
+                     vmin=None, vmax=None, ylabel="Pixels", ymax=None, xlabel="", candidate_policy=None):
     """Render supplied bin edges and heights, without recomputing or normalizing.
 
     'values' takes precedence over 'counts'. Set ylabel for the supplied values.
@@ -484,6 +529,8 @@ def render_histogram(histogram, *, fmt="png", title="", units="", dpi=300, cmap=
     meta = dict(schema="PL1-histogram/2", cmap=cmap, vmin=lo, vmax=hi,
                 xlabel=xlabel, ylabel=ylabel, title=title, bins=len(heights),
                 xlim=[start, stop], ylim=[0., ymax], clipped=int((heights > ymax).sum()))
+    if candidate_policy is not None:
+        meta["candidate_policy"] = candidate_policy
     pw = max(1512, math.ceil(heights.size * 300/dpi) if fmt == "png" else 0,
              _length(xlabel, 39) + 80, _length(title, 48, True)+80)
     ph = max(934, _length(ylabel, 39) + 80)

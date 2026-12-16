@@ -12,7 +12,7 @@ import zipfile
 
 import numpy as np
 
-from gui_smoke import download, wait_run, run
+from gui_smoke import download, legacy_setup, wait_run, run
 from pl1.examples import _setup, _xml
 
 
@@ -54,6 +54,8 @@ def exercise(page, tmp, screens):
     assert first.value.ok
     wait_run(page, "/988")
     initial_layer = page.input_value("#layer")
+    legacy_setup(page)
+    page.click("#experiment-menu")
     page.click("#protocol-open")
     page.click("#p-sparse")
     assert page.input_value("#p-gate") == "local_aligned"
@@ -93,6 +95,7 @@ def exercise(page, tmp, screens):
     assert data["format"] == "PL1.TRPL/1" and data["parameters"]["stop"] == 336
     page.click("#d-close")
     assert page.input_value("#layer") == initial_layer
+    page.click("#experiment-menu")
     page.click("#protocol-open")
     page.set_input_files("#p-file", rec)
     page.wait_for_function("() => document.querySelector('#p-msg').textContent.includes('已读取')")
@@ -125,8 +128,15 @@ def exercise(page, tmp, screens):
         assert "tau_export_int.tif" in z.namelist() and "bic.tif" not in z.namelist()
         rows = list(csv.DictReader(z.read("trace.csv").decode("utf-8-sig").splitlines()))
         assert abs(float(rows[56]["export_time_ns"])-14*48/95)<1e-5
-    page.click("#reset")
+    with page.expect_response("**/api/point") as reset:
+        page.click("#reset")
+    assert reset.value.json()["settings"]["loss"] == "measured_wls"
+    with page.expect_response("**/api/point") as poisson:
+        page.select_option("#loss","poisson")
+    assert poisson.value.json()["settings"]["loss"] == "poisson"
+    page.click("#experiment-menu")
     assert "Poisson" in page.inner_text("#protocol-open")
+    page.click("#d-close")
     page.click("#settings")
     page.click("#quit")
     page.click("#exit")

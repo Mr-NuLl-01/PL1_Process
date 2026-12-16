@@ -1,3 +1,9 @@
+# Local third-party engines and installation settings never belong in Git.
+/engines/
+/pl1/engines/
+*.local.json
+*.user.config
+
 # Never include measured data, output, or generated fixtures.
 *.[sS][eE][tT]
 *.[tT][dD][fF][lL][iI][mM]

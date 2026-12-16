@@ -1,0 +1,42 @@
+/* Engine controls and the isolated, read-only comparison results. */
+#engine-config,#engine-align {font-size:11.5px;padding:1px 4px;color:var(--accent-ink)}
+#engine-config.connected {color:#006e60;background:#ebf8f5}
+#engine-notice {font-size:11.5px;line-height:1.55;padding-top:5px;color:var(--muted)}
+#engine-notice.problem {color:#93420b}
+#engine-align {margin-top:5px;background:#edf1ff;padding:4px 7px}
+#engine-field:has(#engine-notice.problem) select {border-color:#e2aa73}
+#iss-config .iss-path {display:flex;align-items:center;gap:8px;margin:5px 0 8px}
+#iss-config .iss-path input {flex:1;font-size:12px}
+#iss-config .toggle {align-items:flex-start;line-height:1.6}
+#iss-config .toggle input {flex-shrink:0;margin-top:2px}
+#iss-config .hint,.iss-original {overflow-wrap:anywhere}
+#dialog:has(#dual){width:min(1310px,97vw);max-height:96vh}
+#dialog:has(#dual) #d-body {padding-top:0}
+#dual .dual-tools {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#dual>.dual-tools {position:sticky;top:53px;background:white;z-index:1;border-bottom:1px solid var(--hair);padding:9px 0}
+#dual .dual-tools .button {padding-inline:12px}
+#dual .dual-tools h3 {margin:0 auto 0 0}
+#dual .dual-tools .toggle,#dual .dual-tools b,#dual .dual-tools span {font-size:12px}
+#dual-state {flex:1;color:#126b62}
+#dual-progress {margin:8px 0 0}
+#dual-field,#dual-sample {padding:10px 0}
+#dual #dual-summary p {margin:0 0 5px}
+#dual .dual-tiles {display:grid;gap:10px;grid-template-columns:repeat(3,minmax(0,1fr))}
+#dual .dual-tiles>div {min-width:0;border:1px solid var(--edge);border-radius:10px;padding:10px 7px 7px}
+#dual .dual-tiles h3 {text-align:center;font-weight:600}
+#dual .dual-image {height:clamp(190px,29vh,365px);position:relative}
+#dual .dual-value {font:12px var(--mono);color:var(--second);text-align:center}
+#dual .dual-dot {color:#4e658a}
+#dual .dual-a {color:#1964c3}
+#dual .dual-b {color:#b64b09}
+#dual .dual-c {color:#7652a3}
+#dual #dual-overlay svg {display:block;width:100%;height:auto;max-height:51vh}
+#dual #dual-overlay text {font:11.5px var(--mono);fill:var(--second)}
+#dual #dual-point-report {max-width:980px;margin:auto}
+#dual #dual-point-report td:not(:first-child) {font-variant-numeric:tabular-nums}
+#dual .dual-tiles+.hint {margin-top:8px}
+#dual-csv {color:var(--accent-ink)}
+@media(max-height:760px){
+  #dual .dual-image {height:190px}
+  #dual>.dual-tools {padding-block:6px}
+}

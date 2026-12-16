@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 
-from . import __version__, exports, fit
+from . import __version__, engines, exports, fit
 from .analysis import Analysis, MapRun, _int, make_settings, map_payload
 from .distribution import distribution, export_distribution
 from .examples import make_examples
@@ -139,6 +139,8 @@ class Workspace:
         self._data_epoch = 0
         self._rev = 0
         self._job_id = 0
+        self.iss_directory = None
+        self._dual_job = self._dual_thread = self._dual_runs = None
         self.job = None
         self._thread = None
         self.run: MapRun | None = None
@@ -151,6 +153,8 @@ class Workspace:
             self.demo(0)
 
     def _idle(self):
+        if self._dual_job and self._dual_job.stage == "running":
+            raise Outdated("正在进行双引擎对照，请先取消或等待完成。")
         if self.job and self.job.stage == "running":
             raise Outdated("正在拟合，请先取消或等待完成。")
 
@@ -162,6 +166,7 @@ class Workspace:
         self._data_epoch += 1
         self._rev += 1
         self.run = self.job = self.comparison = None
+        self._dual_job = self._dual_runs = None
         self.explore = {}
         self.reference = {}
         self.work = work
@@ -216,7 +221,9 @@ class Workspace:
     def description(self):
         with self._lock:
             data = self.work.describe()
-            data.update(name=self.label, epoch=self._data_epoch, phasor_defaults=_read_periods(),
+            if self.work.has_trace:
+                data["defaults"] = self.work.desktop_defaults()
+            data.update(engines=engines.configuration(self.iss_directory), name=self.label, epoch=self._data_epoch, phasor_defaults=_read_periods(),
                         **self._layers())
             if self.job and self.job.stage == "running":
                 data["running"] = self.job.describe()
@@ -232,8 +239,10 @@ class Workspace:
             summary = dict(
                 backend=run.result.backend, note=run.result.note, seconds=run.seconds,
                 settings=run.settings.dump(), counts=dict(zip(codes.tolist(), counts.tolist())),
-                valid=int(run.result.maps["valid"].sum()), metrics=list(run.result.maps),
+                **run.policy(), metrics=list(run.result.maps),
             )
+            if run.engine_data:
+                summary["engine_metadata"] = run.engine_data["metadata"]
             if "used_components" in run.result.maps:
                 summary["order_counts"] = np.bincount(
                     run.result.maps["used_components"].ravel(), minlength=4).tolist()
@@ -242,6 +251,22 @@ class Workspace:
         items.extend(self.reference)
         return dict(rev=self._rev, metrics=[self.work.metric(k) for k in items], fit=summary,
                     experimental=bool(self.explore), comparison=self.comparison)
+
+    def candidates(self, data):
+        """Switch view atomically; invalidate dependent comparisons, never refit."""
+        with self._lock:
+            self._check(data, revision=True)
+            self._idle()
+            self._time_data()
+            if not self.run:
+                raise ValueError("请先完成整图拟合")
+            view = self.run.with_candidates(data["include_candidates"])
+            if view is not self.run:
+                if self.comparison and self.comparison["key"] in view.result.maps:
+                    self.reference, self.comparison = {}, None
+                self.run = view
+                self._rev += 1
+            return self._layers()
 
     def _array(self, key):
         if not isinstance(key, str):
@@ -289,6 +314,7 @@ class Workspace:
                         series_index_0based=meta.get("series", 0))
             if self.run and key in self.run.result.maps:
                 info["fit_settings"] = self.run.settings.dump()
+                info["candidate_policy"] = self.run.policy()
         return map_distribution(payload, values, metric=metric, unit=data["unit"], origin=info)
 
     def image(self, data):
@@ -297,13 +323,18 @@ class Workspace:
             key = data["key"]
             values, meta = self._array(key), self.work.metric(key)
             run = self.run
+        if run:
+            mask = run.result.maps["candidate_mask"]
+            meta = {**meta, "candidate_mask": base64.b64encode(mask.tobytes()).decode("ascii"),
+                    "last_iteration_mask": base64.b64encode(run.result.maps["last_iteration_mask"].tobytes()).decode("ascii"),
+                    "include_candidates": run.include_candidates}
         # UI-only support mask. A missing third lifetime can mean that
         # the valid model has two components, not that the pixel failed.
         # Never replace its NaN by a fabricated zero in the numerical map.
         base, _, suffix = key.rpartition("_")
         if run and "used_components" in run.result.maps and (
                 key == "used_components" or
-                (base in {"amp", "tau", "tau_se", "alpha", "fraction"} and suffix in {"1", "2", "3"})):
+                (base in {"amp", "tau", "tau_se", "alpha", "fraction", "window_fraction"} and suffix in {"1", "2", "3"})):
             maps = run.result.maps
             top = run.settings.fit.components
             order = top if key == "used_components" else int(suffix)
@@ -321,20 +352,87 @@ class Workspace:
             self._check(data, revision=True)
             key = data["key"]
             values, unit = self._array(key), self.work.metric(key)["units"]
-        return distribution(values, data.get("histogram"), display_normalized=data.get("normalized", False),
-                            units=unit)
+            policy = self.run.policy() if self.run and key in self.run.result.maps else None
+        result = distribution(values, data.get("histogram"), display_normalized=data.get("normalized", False),
+                              units=unit)
+        if policy is not None:
+            result["candidate_policy"] = policy
+        return result
 
     def point(self, data):
         with self._lock:
             use_map = data.get("trace_source") == "map"
             self._check(data, revision=use_map)
             self._time_data()
-            work, run = self.work, self.run
+            work, run, engine_dir = self.work, self.run, self.iss_directory
         if use_map:
             if run is None:
                 raise ValueError("尚无整图拟合结果。")
             return work.map_point(data["point"], run)
-        return work.point(data["point"], make_settings(work.dataset, data["settings"]))
+        return work.point(data["point"], make_settings(work.dataset, data["settings"]), engine_dir=engine_dir)
+
+    def _display(self, display, work=None):
+        from . import paper
+        if not isinstance(display,dict) or set(display)-{"styles","figures","paperStyle","paperPoints",
+                                                         "histSettings","traceView","yscale","markPoor","badColor"}:
+            raise ValueError("工作区显示设置无效")
+        for name in ("styles","figures","paperStyle","traceView","histSettings"):
+            if not isinstance(display.get(name,{}),dict):
+                raise ValueError("工作区显示设置应为对象")
+        if type(display.get("traceView",{}).get("showBackground",True)) is not bool:
+            raise ValueError("背景线显示设置无效")
+        color = display.get("badColor","#ff2d87")
+        if (type(display.get("markPoor",False)) is not bool or not isinstance(color,str)
+                or len(color)!=7 or color[0]!="#" or any(c not in "0123456789abcdefABCDEF" for c in color[1:])):
+            raise ValueError("异常点颜色设置无效")
+        paper.style(display.get("paperStyle",{}))
+        points = display.get("paperPoints",[])
+        if not isinstance(points,list) or len(points)>6:
+            raise ValueError("叠加选点过多")
+        for pt in points:
+            (work or self.work).selection(pt,0)
+        for view in display.get("styles",{}).values():
+            if "cmap" in view:
+                exports.color_lut(view["cmap"])
+            if view.get("mode")=="manual":
+                exports._limits(None,view["vmin"],view["vmax"])
+        return display
+
+    def studio(self, data):
+        from . import studio
+        with self._lock:
+            self._check(data, revision=True)
+            self._idle()
+            self._time_data()
+            work = self.work
+            if data["action"] == "save":
+                return studio.snapshot(work, make_settings(work.dataset, data["settings"]),
+                                       data["point"], self.run, data.get("layer"),
+                                       trace_source=data.get("trace_source","live"),
+                                       display=self._display(data.get("display",{})))
+            if data["action"] == "restore":
+                record = data["record"]
+                # Reopen only an indexed plane of the already attached acquisition.
+                src = record["source"]
+                frame, series = src["frame_index_0based"], src["series_index_0based"]
+                channel = src["channel_index_0based"]
+                meta = work.dataset.metadata
+                if (frame,series) != (meta["frame"],meta["series"]):
+                    ds = load_dataset(self.path,self.sidecar,frame=frame,series=series)
+                    work = Analysis(ds,channel)
+                elif channel != work.channel:
+                    work = Analysis(work.dataset,channel)
+                display = self._display(record.get("display",{}), work)
+                settings, point, run = studio.restore(work, record, engine_dir=self.iss_directory)
+                self._replace(work)
+                self.run = run
+                return dict(workspace=self.description(), settings=settings.dump(),
+                            point=point, layer=record.get("layer"), display=display,
+                            trace_source=record.get("trace_source","live"))
+            if data["action"] == "study":
+                result = studio.study(work, self.path, self.sidecar, data["spec"])
+                return dict(report=result, figure=studio.svg(result, result["position_index"]))
+            raise ValueError("未知的工作台操作")
 
     def protocol(self, data):
         """Preview, validate and transfer parameters without replacing live data."""
@@ -448,6 +546,95 @@ class Workspace:
             self._rev += 1
             return self._layers()
 
+    def engines(self, data):
+        action = data["action"]
+        with self._lock:
+            self._check(data,revision=True)
+            self._idle()
+            if action == "enable":
+                if data.get("confirmed") is not True:
+                    raise ValueError("必须明确确认所选原厂目录可信并已获授权")
+                self.iss_directory = engines.directory(data.get("directory",""))
+            elif action == "disable":
+                self.iss_directory = None
+            elif action == "choose":
+                return dict(directory=engines.choose())
+            else:
+                raise ValueError("未知的引擎配置操作")
+            self._dual_job = self._dual_runs = None
+            return engines.configuration(self.iss_directory)
+
+    def _dual_state(self, data):
+        self._check(data,revision=True)
+        if self._dual_job is None or data.get("job") != self._dual_job.id:
+            raise Outdated("请重新开始本次对照")
+        return self._dual_job
+
+    def dual(self, data):
+        from . import dual
+        with self._lock:
+            self._check(data,revision=True)
+            self._time_data()
+            work, directory = self.work, self.iss_directory
+            action=data["action"]
+            if action in ("progress","cancel","replay"):
+                job = self._dual_state(data)
+                if action=="cancel":
+                    job.stop.set()
+                if action=="replay":
+                    if job.stage!="done" or not self._dual_runs:
+                        raise ValueError("没有可回放的双引擎对照")
+                    a,b=self._dual_runs
+                    return dual.compare_point(work.map_point(data["point"],a),
+                                              work.map_point(data["point"],b))
+                out=job.describe()
+                if job.stage=="done":
+                    out.update(dual.payload(self._dual_runs))
+                return out
+            self._idle()
+            cfg=make_settings(work.dataset,data["settings"])
+            if action=="map":
+                dual.requests(work,cfg,directory)
+                self._job_id+=1
+                job=self._dual_job=Job(self._job_id,2*work.width*work.height,cfg.dump())
+                self._dual_runs=None
+                self._dual_thread=Thread(target=self._compare_maps,args=(job,work,cfg,directory),
+                                         daemon=True,name="pl1-engine-comparison")
+                self._dual_thread.start()
+                return job.describe()
+            if action!="point":
+                raise ValueError("未知双引擎操作")
+        return dual.point(work,cfg,directory,data["point"])
+
+    def _compare_maps(self, job, work, cfg, directory):
+        from . import dual
+        def advance(done,total):
+            with self._lock:
+                job.done,job.total=done,total
+        try:
+            pair=dual.maps(work,cfg,directory,advance,job.stop.is_set)
+            with self._lock:
+                if self._dual_job is not job or work is not self.work or job.stop.is_set():
+                    raise fit.FitCancelled()
+                self._dual_runs=pair
+                job.seconds=time.perf_counter()-job.started
+                job.stage="done"
+        except Exception as exc:
+            with self._lock:
+                job.seconds=time.perf_counter()-job.started
+                job.stage="cancelled" if isinstance(exc,fit.FitCancelled) else "failed"
+                if job.stage=="failed":
+                    job.error=_job_error(exc)
+
+    def dual_export(self, data, folder):
+        from . import dual
+        with self._lock:
+            job=self._dual_state(data)
+            if job.stage!="done" or not self._dual_runs:
+                raise ValueError("请先完成双引擎对照")
+            work,pair=self.work,self._dual_runs
+        return dual.export(folder,work,pair)
+
     def launch(self, data):
         with self._lock:
             self._check(data, revision=True)
@@ -455,19 +642,29 @@ class Workspace:
             self._time_data()
             work = self.work
             cfg = make_settings(work.dataset, data["settings"])
+            engines.require(cfg,self.iss_directory)
+            if cfg.engine != "native":
+                engines.ENGINES[cfg.engine].adapter().validate(work,cfg)
             self._job_id += 1
+            include = data.get("include_candidates",False)
+            if type(include) is not bool:
+                raise ValueError("候选开关应为布尔值")
             job = self.job = Job(self._job_id, work.height * work.width, cfg.dump())
-            self._thread = Thread(target=self._compute, args=(job, work, cfg), daemon=True,
+            self._thread = Thread(target=self._compute, args=(job, work, cfg, include), daemon=True,
                                   name=f"pl1-fit-{job.id}")
             self._thread.start()
             return job.describe()
 
-    def _compute(self, job, work, cfg):
+    def _compute(self, job, work, cfg, include=False):
         def advance(done, total):
             with self._lock:
                 job.done, job.total = done, total
         try:
-            run = work.run(cfg, advance, job.stop.is_set)
+            if cfg.engine == "native":
+                run = work.run(cfg, advance, job.stop.is_set)
+            else:
+                run = work.run(cfg, advance, job.stop.is_set, engine_dir=self.iss_directory)
+            run = run.with_candidates(include)
             with self._lock:
                 if job.stop.is_set() or work is not self.work or job is not self.job:
                     raise fit.FitCancelled()
@@ -503,6 +700,7 @@ class Workspace:
             self._check(data, revision=True)
             self._idle()
             work, run, comparison = self.work, self.run, self.comparison
+            engine_dir = self.iss_directory
             extra = {**self.explore, **self.reference}
             key = data["key"]
             arr = self._array(key)
@@ -512,7 +710,9 @@ class Workspace:
             both = data.get("display", {})
             for k in both:
                 self._array(k)
-            trace_formats = ("trace", "parameters", "trace_bundle")
+            from . import paper
+            trace_formats = ("trace", "parameters", "trace_bundle", "paper_png", "paper_svg",
+                             "paper_zip", "paper_origin", "paper_summary")
             base_key = key.split("__")[-1]
             if run and (fmt == "bundle" or base_key in run.result.maps):
                 if fmt not in trace_formats and make_settings(work.dataset, data["settings"]) != run.settings:
@@ -521,12 +721,23 @@ class Workspace:
         frame_tag = f"frame{meta['frame']+1}_" if meta.get("frame_count", 1) > 1 else ""
         prefix = (f"PL1_series{meta['series']+1}_{frame_tag}ch{work.channel+1}_"
                   if work.has_trace else "PL1_TIFF_")
+        policy = run.policy() if run and base_key in run.result.maps else None
+        bad_mask = (run.result.maps["candidate_mask"] if policy and exports.markable(key)
+                    and view.get("mark_bad") is True else None)
+        if policy and run.settings.engine != "native":
+            prefix += run.settings.engine+"_"
+        if policy and run.include_candidates and fmt not in trace_formats:
+            prefix += "with_candidates_"
+        if fmt in paper.FORMATS:
+            cfg = (make_settings(work.dataset,data["settings"]) if work.has_trace and fmt in trace_formats
+                   and data.get("trace_source") != "map" else None)
+            return paper.export(work, run, data, key, arr, folder, prefix, cfg, engine_dir=engine_dir)
         if fmt in ("tif", "csv"):
             tag = "_norm" if view.get("normalized") else ""
             path = folder / f"{prefix}{key}{tag}.{fmt}"
-            return mapped_file(work, path, key, arr, view)
+            return mapped_file(work, path, key, arr, view, candidate_policy=policy, bad_mask=bad_mask)
         if fmt in ("png", "svg", "figure_pair"):
-            return _figure(work, folder, prefix, key, arr, fmt, view, data.get("figure"))
+            return _figure(work, folder, prefix, key, arr, fmt, view, data.get("figure"), candidate_policy=policy, bad_mask=bad_mask)
         if fmt in ("hist", "hist_png", "hist_svg"):
             normalized = bool(view.get("normalized"))
             unit = work.metric(key)["units"]
@@ -549,7 +760,7 @@ class Workspace:
                 units=dist["units"], dpi=fopt.get("dpi", 300),
                 cmap=view.get("cmap", work.metric(key)["palette"]), vmin=lo, vmax=hi,
                 ylabel={"count": "Pixels", "probability": "Probability", "density": "Probability density"}[dist["ymode"]],
-                ymax=dist["ymax"], xlabel=fopt.get("xlabel", "")))
+                ymax=dist["ymax"], xlabel=fopt.get("xlabel", ""), candidate_policy=policy))
             return path
         if fmt not in (*trace_formats, "bundle"):
             raise ValueError("不支持的导出格式。")
@@ -563,7 +774,7 @@ class Workspace:
                     raise ValueError("尚无整图拟合结果。")
                 trace = work.map_point(data["point"], run)
             else:
-                trace = work.point(data["point"], make_settings(work.dataset, data["settings"]))
+                trace = work.point(data["point"], make_settings(work.dataset, data["settings"]), engine_dir=engine_dir)
         elif fmt in trace_formats:
             raise ValueError("数值 TIFF 没有原始时间道，不能导出 TRPL。")
         if fmt in trace_formats:
@@ -586,6 +797,10 @@ class Workspace:
         with self._lock:
             if self.job:
                 self.job.stop.set()
+            if self._dual_job:
+                self._dual_job.stop.set()
+        if self._dual_thread:
+            self._dual_thread.join(timeout=5)
         if self._thread:
             self._thread.join(timeout=5)
         if self._import is not None:
@@ -613,7 +828,7 @@ def _change_range(view, dist):
     return a+lo*(b-a), a+hi*(b-a)
 
 
-def _figure(work, folder, prefix, key, arr, fmt, view, opts=None):
+def _figure(work, folder, prefix, key, arr, fmt, view, opts=None, *, candidate_policy=None, bad_mask=None):
     """Map rendering options are separate from quantitative arrays."""
     from .figures import render_map
     opts = opts or {}
@@ -645,7 +860,8 @@ def _figure(work, folder, prefix, key, arr, fmt, view, opts=None):
         colorbar=opts.get("colorbar", True), colorbar_only=opts.get("colorbar_only", False),
         pixel_size_um=pitch, scale_um=opts.get("scale_um"), crop=opts.get("crop"),
         dpi=opts.get("dpi", 300), units=m["units"],
-        categories=fit.categories(key) if not normalized else None,
+        categories=fit.categories(key) if not normalized else None, candidate_policy=candidate_policy,
+        bad_mask=bad_mask, bad_color=view.get("bad_color","#ff2d87"),
     )
     tag = "_norm" if normalized else ""
     if fmt == "figure_pair":

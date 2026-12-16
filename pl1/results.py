@@ -12,7 +12,75 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__, exports, fit
+from .candidates import COMPONENT_FLAGS, PAIR_FLAGS
 from .analysis import Analysis, MapRun, metric, _safe, pooled_reference, source_indices
+
+
+_ISS_METADATA = {
+    "engine", "assembly_version", "assembly_sha256", "adc_step_ns", "step_ns", "rebin", "res",
+    "first_group", "stop_group", "tau_bounds_ns", "stop_reasons", "reasons", "model_reference",
+    "model_check", "residual_semantics", "seed_policy", "loss", "background_mode",
+}
+_ISS_FIELDS = {
+    "stop_reason", "chi_square", "iteration_count", "background", "tau", "amp", "fraction",
+    "model", "residual", "comparable", "reason", "peak_group", "tau_init", "amp_init", "background_init",
+}
+
+
+def iss_metadata(meta):
+    """Only algorithm metadata. In particular, never include the installation directory."""
+    return {k:v for k,v in meta.items() if k in _ISS_METADATA}
+
+
+def iss_record(trace):
+    raw = trace.get("iss")
+    if raw is None:
+        return None
+    detail = {k:v for k,v in raw.items() if k in _ISS_FIELDS}
+    detail["metadata"] = iss_metadata(raw.get("metadata") or {})
+    return _safe(detail)
+
+
+def iss_fields(trace):
+    """Keep solver order and the solver's own amplitude reference and group units."""
+    raw = trace.get("iss")
+    if raw is None:
+        return {}
+    fields = {
+        "iss_stop_reason": raw.get("stop_reason"),
+        "iss_chi_square": raw.get("chi_square"),
+        "iss_iteration_count": raw.get("iteration_count"),
+        "iss_comparable": raw.get("comparable"),
+        "iss_reason": raw.get("reason"),
+        "iss_peak_group_0based": raw.get("peak_group"),
+        "iss_background_counts_per_group": raw.get("background"),
+        "iss_background_init_counts_per_group": raw.get("background_init"),
+    }
+    for name, suffix in (("tau", "_ns"), ("amp", "_counts_per_group"), ("fraction", ""),
+                         ("tau_init", "_ns"), ("amp_init", "_counts_per_group")):
+        values = raw.get(name)
+        for i in range(trace["settings"]["components"]):
+            fields[f"iss_{name}_{i+1}{suffix}"] = values[i] if values is not None and i<len(values) else None
+    return fields
+
+
+def iss_columns(trace):
+    """Sparse alignment to native ADC rows, never interpolation or residual repair."""
+    raw = trace.get("iss")
+    if raw is None:
+        return {}
+    cfg = trace["settings"]
+    n, step = len(trace["raw"]), cfg["rebin"]
+    first = (raw.get("metadata") or {}).get("first_group", cfg["start"]//step)
+    columns = {name: [None]*n for name in ("iss_group_0based", "iss_model_counts_per_group", "iss_intensity_res")}
+    model, residual = raw.get("model"), raw.get("residual")
+    for j,i in enumerate(range(cfg["start"],cfg["stop"],step)):
+        columns["iss_group_0based"][i] = first+j
+        if model is not None and j<len(model):
+            columns["iss_model_counts_per_group"][i] = model[j]
+        if residual is not None and j<len(residual):
+            columns["iss_intensity_res"][i] = residual[j]
+    return columns
 
 
 def _json(path, payload):
@@ -28,6 +96,54 @@ def _frame_tags(work):
     return {}
 
 
+def trace_state(trace):
+    """Classify the exported curve without changing its acceptance status."""
+    values = trace["values"]
+    candidate = trace.get("candidate") or {}
+    valid = bool(values["valid"])
+    status = int(values["status"])
+    available = not valid and status in (4, 5) and bool(candidate.get("available"))
+    state = "valid" if valid else "candidate" if available else "unavailable"
+    return dict(engine=trace["settings"].get("engine", "native"),
+                solution_kind=state, status=status, valid=valid, candidate_available=available,
+                last_iteration=bool(candidate.get("last_iteration", False)),
+                converged=bool(candidate.get("converged", values.get("converged", False))),
+                evaluation_only=bool(candidate.get("evaluation_only", values.get("evaluation_only", False))),
+                reason=trace["reason"])
+
+
+def candidate_fields(candidate):
+    """Flatten independent causes; preserve original component numbering."""
+    c = candidate or {}
+    rows = c.get("component_reasons", [])
+    fields = dict(candidate_components=c.get("components"),
+                  candidate_ill_conditioned=c.get("ill_conditioned"),
+                  candidate_pair_flags=c.get("pair_flags"),
+                  candidate_pairs=" | ".join(f"{a}+{b}" for a,b in c.get("pairs", [])),
+                  candidate_reasons=" | ".join(c.get("reasons", [])))
+    for i in range(1, 4):
+        fields[f"candidate_component_flags_{i}"] = c.get(f"component_flags_{i}")
+        fields[f"candidate_component_reasons_{i}"] = " | ".join(rows[i-1]) if i <= len(rows) else ""
+    return fields
+
+
+def trace_fields(trace):
+    return {**trace_state(trace), **candidate_fields(trace.get("candidate")), **iss_fields(trace)}
+
+
+def trace_provenance(trace):
+    record = {**trace_state(trace), "candidate": trace.get("candidate")}
+    if trace.get("iss") is not None:
+        record["iss"] = iss_record(trace)
+    return record
+
+
+def trace_details(trace):
+    details = {k: trace[k] for k in ("source", "center", "bounds", "settings", "backend",
+               "values", "reason", "note", "total", "background_check", "gate_check", "segments")}
+    return {**details, **trace_provenance(trace)}
+
+
 def write_trace(path, trace, dt, *, work=None):
     """Native ADC samples and aligned fit groups, one row per native bin.
 
@@ -37,8 +153,11 @@ def write_trace(path, trace, dt, *, work=None):
     cfg = trace["settings"]
     k = cfg["components"]
     origin = source_indices(work)
+    state = trace_fields(trace)
+    original = iss_columns(trace)
     compare = cfg.get("export_axis", False)
     weighted = cfg.get("loss") == "measured_wls"
+    residual_keys = ("pearson", "deviance", "device")
     extra = (["export_time_ns"] if compare else []) + (["residual_over_sqrt_max_measured_1"] if weighted else [])
     with Path(path).open("w", encoding="utf-8-sig", newline="") as out:
         csv_out = csv.writer(out)
@@ -49,10 +168,12 @@ def write_trace(path, trace, dt, *, work=None):
                           *[f"native_component_{i+1}_counts" for i in range(k)],
                           *[f"group_component_{i+1}_counts" for i in range(k)],
                           "group_background_counts", "in_background_window",
-                          "reference_expected_native_counts", *extra, *origin])
+                          "reference_expected_native_counts", *extra, *["residual_"+key for key in residual_keys],
+                          *origin, "trace_source", *state, *original])
         for i, count in enumerate(trace["raw"]):
             group = [""] * 6
             diagnostics = [""] * len(extra)
+            other = [""] * len(residual_keys)
             group_bg = ""
             in_ref = (cfg.get("background_start") is not None
                       and cfg["background_start"] <= i < cfg["background_stop"])
@@ -62,6 +183,7 @@ def write_trace(path, trace, dt, *, work=None):
                 j = (i - cfg["start"]) // cfg["rebin"]
                 group = [i, min(i + cfg["rebin"], cfg["stop"]), trace["time"][j],
                          trace["obs"][j], trace["model"][j], trace["residual"][j]]
+                other = [trace["residuals"][key][j] for key in residual_keys]
                 n = len(trace["raw"])
                 diagnostics = ([i * dt * n / (n-cfg["rebin"])] if compare else [])
                 if weighted:
@@ -75,7 +197,8 @@ def write_trace(path, trace, dt, *, work=None):
             background = "" if native is None else trace["values"]["background"]
             csv_out.writerow([i, i * dt, count, *group, native, native_residual, background,
                               *[trace["native_components"][c][i] for c in range(k)], *parts,
-                              group_bg, int(in_ref), b if in_ref else "", *diagnostics, *origin.values()])
+                              group_bg, int(in_ref), b if in_ref else "", *diagnostics, *other, *origin.values(),
+                              trace["source"], *state.values(), *(column[i] for column in original.values())])
 
 
 def write_point_table(path, trace, *, work=None):
@@ -92,7 +215,25 @@ def write_point_table(path, trace, *, work=None):
         out.writerow(["backend", trace["backend"], "", "map backend or independent fit backend"])
         out.writerow(["total_counts", trace["total"], "counts", "all native bins"])
         out.writerow(["reason", trace["reason"], "", "fit status explanation"])
+        for key, value in trace_fields(trace).items():
+            if key != "reason" and key not in trace["values"]:
+                if key.startswith("iss_"):
+                    unit = "ns" if key.endswith("_ns") else "counts/group" if key.endswith("_counts_per_group") else ""
+                    out.writerow([key, value, unit, "ISS original order; amplitude origin = first in-window peak group"])
+                else:
+                    out.writerow([key, value, "", "candidate = rejected diagnostic only; no parameter uncertainty"
+                                  if key == "solution_kind" else "fit screening"])
+        if trace.get("iss") is not None:
+            out.writerow(["iss_intensity_res", "see trace.csv", "",
+                          "Original IntensityRes, including the reported final group. Separate from PL1 residuals."])
+            out.writerow(["converted_reference", "first native bin in fit window", "counts/bin",
+                          "Converted amp_i and background when available. Raw group returns use iss_ prefix."])
         for k, v in trace["settings"].items():
+            if isinstance(v, (list, tuple)):
+                for i, item in enumerate(v, 1):
+                    unit = {"tau_init": "ns", "amp_init": "counts/bin"}.get(k, "")
+                    out.writerow([f"settings.{k}_{i}", item, unit, "component row input"])
+                continue
             out.writerow(["settings." + k, v, {"dt_ns": "ns", "start": "bin",
                           "stop": "bin", "rebin": "bin", "background": "counts/pixel/bin",
                           "background_start": "bin", "background_stop": "bin",
@@ -129,9 +270,7 @@ def write_point_zip(path, work, trace):
         stage = Path(tmp)
         write_trace(stage / "trace.csv", trace, work.dataset.bin_ns, work=work)
         write_point_table(stage / "parameters.csv", trace, work=work)
-        details = {k: trace[k] for k in ("source", "center", "bounds", "settings", "backend",
-                   "values", "reason", "note", "total", "background_check", "gate_check")}
-        _json(stage / "trace.json", {**details, **source_indices(work)})
+        _json(stage / "trace.json", {**trace_details(trace), **source_indices(work)})
         files = sorted(stage.iterdir())
         sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out:
@@ -141,11 +280,13 @@ def write_point_zip(path, work, trace):
     return path
 
 
-def mapped_file(analysis, destination, key, values, view=None):
+def mapped_file(analysis, destination, key, values, view=None, *, candidate_policy=None, bad_mask=None):
     """vmin/vmax and palette only affect PNG, never numerical values."""
     view = view or {}
     meta = analysis.metric(key)
     normalized = bool(view.get("normalized", False))
+    marked = (Path(destination).suffix.lower() == ".png" and view.get("mark_bad") is True
+              and exports.markable(key))
     if not normalized and not key.startswith("delta__"):
         codes = fit.categories(key)
         bounds = (min(codes), max(codes)) if codes else {
@@ -159,6 +300,8 @@ def mapped_file(analysis, destination, key, values, view=None):
         cmap=view.get("cmap", meta["palette"]), vmin=view.get("vmin"), vmax=view.get("vmax"),
         pixel_size_um=analysis.dataset.metadata.get("pixel_size_um"),
         categories=fit.categories(key) if not normalized else None,
+        bad_mask=bad_mask if marked else None, bad_color=view.get("bad_color", exports.DEFAULT_BAD_COLOR),
+        **({"candidate_policy": candidate_policy} if candidate_policy is not None else {}),
         **_frame_tags(analysis),
     )
 
@@ -180,16 +323,28 @@ def _record(analysis, run, arrays, display):
         "arrays": {k: analysis.metric(k) for k in arrays},
         "display_png_only": display, "status_codes": fit.STATUS,
         "readme": ("TIFF=float32, CSV=unscaled numeric matrix; raw intensity includes all bins. "
-                   "Invalid lifetime is NaN, not zero. PNG may be normalized or clipped for viewing. "
+                   "Unavailable lifetimes are NaN. A finite lifetime may be a rejected candidate. "
+                   "Use valid for accepted fits. PNG may be normalized or clipped for viewing. "
                    "Quick G and S use the original full gate, record period, harmonic 1, t0=0, "
                    "bin centres, no IRF or background correction; separate from the phasor dialog."),
     }
     if run is not None:
         codes, counts = np.unique(run.result.maps["status"], return_counts=True)
         record["fit"] = {
+            "engine": run.settings.engine,
             "parameters": run.settings.dump(), "backend": run.result.backend,
             "note": run.result.note, "elapsed_seconds": run.seconds,
             "status_counts": dict(zip(codes.tolist(), counts.tolist())),
+            "candidate_policy": run.policy(),
+            "candidate_fields": {
+                "candidate_mask": "1 = rejected but replayable. Retains the original status code.",
+                "candidate_included": "1 = included in displayed estimate layers. Does not change valid.",
+                "last_iteration_mask": "1 = unconverged final iterate, rejected, diagnostic use only.",
+                "unavailable": "valid=0 and candidate_mask=0. No model estimate.",
+                "converged": "Numerical termination only. Evaluation-only has no optimized parameters.",
+                "component_flags": COMPONENT_FLAGS,
+                "pair_flags": PAIR_FLAGS,
+            },
             "model": "tail-only sum A_i exp(-t/tau_i) + B; no IRF reconvolution",
             "objective": ("minimize sum((measured-model)^2/max(measured,1)) on grouped counts; "
                           "keep zero observations; wls_reduced divides by N-p. quality is Poisson "
@@ -208,16 +363,17 @@ def _record(analysis, run, arrays, display):
             "selection": ("strict: fixed requested order. bic: compare valid orders 1..K, "
                           "same counts, gate, rebin, dark constraint and spatial support. "
                           "D + p*log(N); N = decay groups plus one disjoint reference total if used. "
-                          "used_components=0 means invalid; absent terms are NaN. "
+                          "used_components=0 means no accepted model. Diagnostic candidate order is separate. "
                           "requested_status is the originally requested highest order. "
                           "bic_gap is the difference between the two best valid criteria."),
             "occupied_stop_policy": ("parameters.occupied_stop=true = explicitly accepted a provisional all-channel zero-tail "
                               "suggestion for this channel's fit stop only, not a SET, "
                               "an acquisition mask, a phasor gate or a change to raw data."),
+            "warning_bits": fit.WARNING_FLAGS,
             "gate_policy": ("Manual: start is shared. Automatic: start is nominal only; "
                             "gate_start and peak_bin maps store actual native bins. "
                             "A missing gate means no fit. Stop is exclusive. "
-                            "Local peak search stops at T2. Shared uses the acquisition-wide peak."),
+                            "Legacy local modes search up to T2. Independent modes use peak_start:peak_stop and signed peak_offset."),
             "time_origin": ("A_i is the fitted first native bin above B at the actual gate. "
                             "Alpha, fraction, tau_amp and tau_int can change with that origin. "
                             "Check a common tail gate for quantitative comparisons."),
@@ -232,11 +388,22 @@ def _record(analysis, run, arrays, display):
         if "used_components" in run.result.maps:
             record["fit"]["order_counts"] = np.bincount(
                 run.result.maps["used_components"].ravel(), minlength=4).tolist()
+        if run.settings.engine == "iss":
+            record["fit"].update(
+                model="ISS Tail Fitting. Native-bin estimates and replay are conversions when available.",
+                objective="ISS reported chi_square and IntensityRes are preserved separately from PL1 diagnostics.",
+                time_origin="iss_raw.npz: original component order, amp in counts/group at the first highest "
+                            "group within the fit window. Converted amp_i: counts/native bin at the window start.",
+                raw_output={"arrays":"iss_raw.npz", "metadata":"iss_metadata.json",
+                            "layout":"Y,X,...; model and residual last axis follows the original grouped fit window",
+                            "status":"Use stop_code and reason_code with stop_reasons and reasons in metadata. "
+                                     "Raw output may remain available when conversion failed."},
+            )
     return record
 
 
 def write_results(directory, analysis: Analysis, run: MapRun | None, *,
-                  extra=None, trace=None, display=None, figures=None, bins=64, comparison=None):
+                  extra=None, trace=None, display=None, figures=None, bins=64, comparison=None, diagnostics=None):
     """Write a fresh analysis bundle. Reject existing files rather than overwrite."""
     dest = Path(directory)
     if dest.exists() and any(dest.iterdir()):
@@ -248,31 +415,59 @@ def write_results(directory, analysis: Analysis, run: MapRun | None, *,
     if extra:
         arrays.update(extra)
     display = display or {}
+    policy = run.policy() if run else None
     if figures is None:
         figures = ("intensity", "tau_amp", "tau_int", "quality", "status",
                    "tau_export_int", "wls_reduced", "tau_export_se", "origin_decades")
     for key, arr in arrays.items():
         if not re.fullmatch(r"[a-z0-9_]+", key):
             raise ValueError("无效的输出字段")
+        mapped = run is not None and key.removeprefix("delta__") in run.result.maps
         for ext in ("tif", "csv"):
-            mapped_file(analysis, dest / f"{key}.{ext}", key, arr)
-        if key in figures and np.isfinite(arr).any():
+            mapped_file(analysis, dest / f"{key}.{ext}", key, arr, candidate_policy=policy if mapped else None)
+        if key in figures:
             view = display.get(key, {})
-            mapped_file(analysis, dest / f"{key}.png", key, arr, view)
-            h = exports.histogram(arr, bins=bins)
-            exports.export_histogram(dest / f"{key}_histogram.csv", h)
+            marked = mapped and exports.markable(key) and view.get("mark_bad") is True
+            mask = run.result.maps["candidate_mask"] if marked else None
+            finite = np.isfinite(arr).any()
+            if finite or (mask is not None and mask.any()):
+                mapped_file(analysis, dest / f"{key}.png", key, arr, view,
+                            candidate_policy=policy if mapped else None, bad_mask=mask)
+            if finite:
+                h = exports.histogram(arr, bins=bins)
+                exports.export_histogram(dest / f"{key}_histogram.csv", h)
     metadata = _record(analysis, run, arrays, display)
     if run:
         from .protocol import recipe
         _json(dest / "fit_recipe.json", recipe(analysis, run.settings))
+        if run.engine_data:
+            # Preserve the full, unfiltered return arrays even for a hidden
+            # candidate or a fit with no safe native-bin reconstruction.
+            payload = run.engine_data
+            raw_arrays = {k: np.asarray(v) for k,v in payload["arrays"].items()}
+            if any(not re.fullmatch(r"[a-z0-9_]+", k) or a.dtype.kind not in "buif"
+                   for k,a in raw_arrays.items()):
+                raise ValueError("原厂原始数组应只含数值字段。")
+            np.savez_compressed(dest / "iss_raw.npz", **raw_arrays)
+            _json(dest / "iss_metadata.json", iss_metadata(payload["metadata"]))
+        if run.result.candidates and np.any(run.result.candidates["status"]):
+            maps = run.result.maps
+            with (dest / "candidate_diagnostics.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                out = csv.writer(stream)
+                out.writerow(["x", "y", "engine", "status", "valid", "candidate_available", "candidate_included", "converged", "last_iteration",
+                              "evaluation_only", *candidate_fields(None)])
+                for y,x in zip(*np.nonzero(run.result.candidates["status"])):
+                    c = fit.candidate_point(run.result.candidates, (y,x))
+                    out.writerow([x, y, run.settings.engine, maps["status"][y,x], False, c["available"], int(maps["candidate_included"][y,x]),
+                                  c["converged"], c["last_iteration"], c["evaluation_only"], *candidate_fields(c).values()])
     if comparison:
         metadata["reference_comparison"] = comparison
     if trace:
         write_trace(dest / "trace.csv", trace, analysis.dataset.bin_ns, work=analysis)
         write_point_table(dest / "trace_parameters.csv", trace, work=analysis)
-        metadata["trace"] = {k: trace[k] for k in (
-            "source", "center", "bounds", "total", "values", "settings", "backend", "reason", "note",
-            "background_check", "gate_check")}
+        metadata["trace"] = trace_details(trace)
+    if diagnostics is not None:
+        _json(dest / "sensitivity.json", diagnostics)
     _json(dest / "analysis.json", metadata)
     with (dest / "SHA256SUMS.txt").open("w", encoding="ascii") as manifest:
         for file in sorted(dest.iterdir()):

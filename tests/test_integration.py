@@ -47,7 +47,10 @@ def test_command_line_from_clean_folder(tmp_path):
     cli("inspect", helix, "--channel", 0, code=2)
     cli("run", helix, "-o", tmp_path / "bad", "--res", 89, code=2)
     dest = tmp_path / "results"
-    report = cli("run", helix, "--res", 128, "--experimental", "--backend", "cpu",
+    # The synthetic truth bound below is the original Poisson/local-after
+    # regression. Pin that recipe now that the desktop and CLI default to WLS.
+    report = cli("run", helix, "--loss", "poisson", "--gate", "local-after",
+                 "--res", 128, "--experimental", "--backend", "cpu",
                  "--point", "27", "19", "-o", dest)
     assert report["valid_pixels"] > .98 * 6912 and report["total_pixels"] == 6912
     assert report["backend"] == "cpu"

@@ -1,9 +1,11 @@
 import {
   applyStyle, autoRange, clamp, decodeMap, drawHistogram, drawMap, drawTrace,
-  gradient, int, isCategory, mapPoint, num,
+  candidateOf, gradient, hasModel, int, isCategory, mapPoint, num,
 } from './plots.js';
 import {openText} from './textdata.js';
-import {openProtocol, nominalStart} from './protocol.js';
+import {openProtocol, nominalStart, independentGate} from './protocol.js';
+import {candidateSummary,componentIssue,cudaHint,evaluationOnly,parameterEditor,resizeStarts,sameSetting} from './workbench.js';
+import {engineName,issIssues,configureEngine,alignEngine,compareEngines,issDetails} from './engines.js';
 
 const $ = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
@@ -41,12 +43,13 @@ function icons(root=document) {
 icons();
 const app = {
   ws:null, cfg:null, meta:null, job:null, point:{x:0,y:0}, trace:null, zoom:1, focus:null,
-  maps:[null,null], geo:[null,null], active:0, radius:0, select:'point', units:'bin',
+  maps:[null,null], geo:[null,null], active:0, radius:0, select:'point', units:'ns',
   styles:{}, yscale:'log', histBins:64, frame:null, loading:false, viewport:null,
-  traceSource:'live', histSettings:{}, histResult:{}, figures:{},
+  traceSource:'live', histSettings:{}, histResult:{}, figures:{},markPoor:false,badColor:'#ff2d87',
 };
 let serial=0, mapRequests=[0,0], histRequests={}, pointRequest=0, traceTimer=0, toastTimer=0, dropCount=0;
 const dialog=$('dialog');
+const parameters=parameterEditor({app,num,changed:paramsChanged,say,redraw});
 const nonce=location.hash.slice(1) || sessionStorage.getItem('pl1-session');
 if (location.hash) {
   sessionStorage.setItem('pl1-session',nonce);
@@ -58,7 +61,8 @@ async function post(action,data={},upload=null,download=false) {
   if(!upload)headers['Content-Type']='application/json';
   const body=upload?.body??JSON.stringify({epoch:app.ws?.epoch,rev:app.ws?.rev,...data});
   let res;
-  try {res=await fetch('/api/'+action,{method:'POST',headers,body,cache:'no-store'});}
+  try {res=await fetch('/api/'+action,{method:'POST',headers,body,cache:'no-store',
+    keepalive:action==='dual'&&data.action==='cancel'});}
   catch {throw new Error('与本机程序的连接已断开，请重新启动 PL1 Process。');}
   if(!res.ok) {
     const error=await res.json().catch(()=>null);
@@ -127,11 +131,28 @@ function options(el,values,chosen) {
 const styleFor=key=>app.styles[key]||{};
 const layerFor=slot=>slot===0?app.ws.native[0].key:$('layer').value;
 const labelFor=key=>app.ws.metrics.find(m=>m.key===key)?.label||key;
-const unitFor=m=>m?.normalized?'0–1':m?.units||'';
+const unitFor=m=>m?.normalized?'0–1':['reliability','converged'].includes(m?.key)?'':m?.units||'';
 const statusKey=key=>['status','requested_status','status_1','status_2'].includes(key);
+const reliabilityNames=['无效','需复核','未触发警告'];
+const warningNames=['相对标准误 ≥ 50%','自由背景与慢 τ 的相关系数绝对值 ≥ 0.95',
+  '近优初值解的寿命分歧 ≥ ln(1.25)','前两阶 BIC 差 < 2','慢 τ 超过拟合窗宽','无第二个有效阶数供 BIC 比较'];
+function warnings(code){
+  return warningNames.filter((_,j)=>code&(1<<j)).join('、');
+}
+function mapValue(m,v,digits){
+  if(!Number.isFinite(v))return '—';
+  if(statusKey(m.key))return app.meta.statuses[v];
+  if(m.key==='reliability')return reliabilityNames[v];
+  if(m.key==='converged')return v?'已收敛':'未收敛';
+  if(m.key==='evaluation_only')return v?'固定模型评估':'拟合或未求解';
+  if(m.key==='candidate_mask')return v?'有候选':'无候选';
+  if(m.key==='candidate_included')return v?'已纳入':'未纳入';
+  if(m.key==='last_iteration_mask')return v?'未收敛·末次迭代':'非末次迭代候选';
+  return num(v,digits);
+}
 const orderName=k=>['未通过','单指数','双指数','三指数'][k]||'—';
 function orderAt(m,index){
-  if(!m.order_bits)return null;
+  if(!m.order_bits||m.candidate_mask?.[index])return null;
   const code=m.order_bits[index], k=code&3, reason=code>>2;
   if(k>=m.order_index&&m.key!=='used_components')return null;
   const detail=reason?app.meta.statuses[reason]:'BIC 更偏向低阶';
@@ -139,14 +160,21 @@ function orderAt(m,index){
   const label=m.key==='used_components'?orderName(k):'未选 · '+orderName(k);
   return {label,note:k<m.order_index?orderName(m.order_index)+'：'+detail:'采用'+orderName(k)};
 }
-const gateNames={local_aligned:'逐点峰后 · 按整组',local_after:'逐点峰后 · 默认',local_peak:'逐点峰道 · 从峰起',
-  shared:'全图峰后 · 共用起点',manual:'手动 · 共用区间'};
+const gateNames=Object.fromEntries([...$('gate-mode').options].map(o=>[o.value,o.text]));
 const dirty=()=>Boolean(app.ws.fit && (app.invalidSettings ||
-  Object.keys(app.cfg).some(k=>app.cfg[k]!==app.ws.fit.settings[k])));
+  Object.keys(app.cfg).some(k=>!sameSetting(app.cfg[k],app.ws.fit.settings[k]))));
 function requiresFit(key) {
   return app.ws.fit?.metrics?.includes(key?.split('__').at(-1)) || false;
 }
 function isStale(key){return dirty()&&requiresFit(key);}
+function candidateTag(m,index){
+  if(!requiresFit(m.key)||!m.candidate_mask?.[index])return '';
+  const name=m.last_iteration_mask?.[index]?'未收敛·末次迭代':'候选';
+  // Status, standard errors, photon counts and accepted order do not use
+  // the candidate estimates, even when they share the same spatial mask.
+  const estimate=/^(tau_(amp|int)|background|quality|wls_reduced|(tau|amp|alpha|fraction|window_fraction)_[123])$/.test(m.key);
+  return name+(estimate?(m.include_candidates?' · 纳入':' · 排除'):'');
+}
 function setActive(slot) {
   if(!app.maps[slot])slot=0;
   app.active=slot;
@@ -162,9 +190,11 @@ function drawStats() {
   if(!h){$('hist-stats').replaceChildren();return;}
   const extra=h.ymode&&h.ymode!=='count'?
     (h.ymode==='probability'?'概率':'密度'):(h.normalized?'X · 归一化':'像素');
-  $('hist-stats').innerHTML=[
+  const labels=m.key==='reliability'?reliabilityNames:m.key==='converged'?['未收敛','已收敛']:null;
+  const stats=labels?labels.map((name,i)=>[name,int(m.classCounts[i])]):[
     ['均值',num(h.mean)],['中位',num(h.median)],['标准差',num(h.std)],['分布',extra],
-  ].map(([label,v])=>`<span>${label}<b>${v}</b></span>`).join('');
+  ];
+  $('hist-stats').innerHTML=(labels?[['全图','px'],...stats]:stats).map(([label,v])=>`<span>${label}<b>${v}</b></span>`).join('');
   $('hist-stats').title=`${m.label} ${h.units??unitFor(m)} · 范围内 ${int(h.n)} / ${int(h.n_total)} · 下方 ${int(h.n_under||0)} · 上方 ${int(h.n_over||0)} · 无效 ${int(h.n_invalid)}`;
 }
 const histSpec=(key)=>({bins:app.histBins,...app.histSettings[key]});
@@ -187,18 +217,19 @@ function drawMaps(box=null) {
     const value=m.data[idx], units=unitFor(m);
     const xy=app.ws.meta.pixel_size_um?'µm':'px';
     const order=orderAt(m,idx);
-    const textValue=order?order.label:statusKey(m.key)?app.meta.statuses[value]:num(value,5);
+    const textValue=order?order.label:mapValue(m,value,5);
     const stale=isStale(m.key);
     const countText=m.omitted?`浅黄未选 ${int(m.omitted)} · 无效 ${int(m.histogram.n_invalid-m.omitted)}`:
-      m.histogram.n_invalid?`无效 ${int(m.histogram.n_invalid)}`:`${int(m.histogram.n)} 像素`;
+      m.histogram.n_invalid?`本层缺值 ${int(m.histogram.n_invalid)}`:`${int(m.histogram.n)} 像素`;
     const selected=box||app.point.roi;
     if(selected){
       const [x0,y0,x1,y1]=selected;
       foot.innerHTML=`<span class="roi-coords">${box?'正在框选':'选区'} · <b>X ${x0}–${x1}　Y ${y0}–${y1}</b></span><span>${int((x1-x0+1)*(y1-y0+1))} px</span>`;
       foot.title='端点均计入。曲线为空间求和，拟合全图不受此框选限制。';return;
     }
-    const tag='选点';
-    foot.innerHTML=`<span>${tag} <b>${htmlEscape(textValue)}</b> ${order?'':htmlEscape(units)}</span>
+    const candidate=candidateTag(m,idx);
+    const tag=candidate||'选点';
+    foot.innerHTML=`<span class="${candidate?'candidate-tag':''}">${tag} <b>${htmlEscape(textValue)}</b> ${order?'':htmlEscape(units)}</span>
       <span class="${stale?'alert':''}">${stale?'参数已改，请重算':countText+' · 轴 '+xy}</span>`;
     foot.title=`显示范围 ${num(m.view.vmin)} – ${num(m.view.vmax)}；色标外 ${int(m.clipped)} 像素，原值未裁剪；网格坐标从左上首像素起算。`;
     if(m.omitted)foot.title='浅黄：有有效低阶结果，但未采用这一分量。格纹：拟合未通过。数值导出均为空值，请对照实际阶数和状态图。'+foot.title;
@@ -210,18 +241,54 @@ function drawMaps(box=null) {
   $('zoom-out').disabled=app.zoom<=1;
   $('zoom-in').disabled=app.zoom>=8;
 }
+const residualLabels={raw:'原始差',pearson:'Pearson',deviance:'偏差',device:'设备对照'};
+const displayUnit=g=>g.rate?'计数/原生道':g.native?'计数/道':'计数/组';
+function peakSummary(t){
+  if(!t)return '';
+  const q=t.gate_check;
+  const tied=(i,a)=>i==null?'—':a?.length>1?i+' 等 '+a.length+' 道':i;
+  const group=q.group_peak==null?'—':`[${q.group_peak}, ${q.group_stop})`;
+  return `原生 ${tied(q.raw_peaks?.[0],q.raw_peaks)} · 最高组 ${group}\n支持 ${q.pulse_peak??'—'} · 参考 ${q.reference_peak??'—'} · T₁ ${q.start??'—'}`;
+}
+function supportText(t){
+  if(!t)return '';
+  const [x0,y0,x1,y1]=t.bounds,w=x1-x0+1,h=y1-y0+1;
+  const clipped=!app.point.roi&&(w*h<(2*t.settings.radius+1)**2);
+  const mode=t.source==='map'?'回放':app.point.roi?'选区':'即时';
+  return `${mode} · ${w} × ${h} = ${w*h} px${clipped?' · 边缘裁切':''}　X ${x0}–${x1}，Y ${y0}–${y1}`;
+}
+function syncBackground(){
+  const shown=app.traceView?.showBackground!==false;
+  for(const el of all('.trace-b input'))el.checked=shown;
+  for(const canvas of [$('trace'),$('trace-detail')])if(canvas){
+    canvas.setAttribute('aria-label','衰减曲线与残差，蓝线左右调区间，'+
+      (shown?'绿线上下调背景，':'背景线已隐藏，')+'Δ 零线调残差图高度');
+  }
+}
+function toggleBackground(e){
+  if(drag)stopDrag();
+  app.traceView.showBackground=e.target.checked;
+  drawDecay();
+}
+on('show-background','change',toggleBackground);
 function drawDecay(window=null) {
+  syncBackground();
+  parameters.render(app.trace);
   app.traceGeo=drawTrace($('trace'),app,window);
   updateTraceTools();inspector?.render();
   const t=app.trace,block=app.traceGeo?.block||1;
   $('trace-expand').disabled=!app.traceGeo;
   $('trace-expand').dataset.compact=block>1?'均值 · 放大':'放大';
-  $('trace-count-unit').textContent=t?.settings.rebin>1?'计数/组':'计数/道';
-  $('trace-density').textContent=block>1?'均值 ≤'+block+' 组 · 放大':'放大';
-  $('trace-expand').title=(block>1?'实测、模型与残差按相同区间取均值，0 行保留零计数组。':'')+
+  const g=app.traceGeo;
+  $('trace-count-unit').textContent=g?(g.unit>1?'×'+g.unit+' ':'')+displayUnit(g):'计数';
+  $('trace-density').textContent=(block>1?'点＋均值 · ':'')+'放大';
+  $('trace-expand').title=(block>1?'保留各组原值，深色短线为组均值。':'')+
     (app.traceSource==='map'?'只读放大整图原曲线。':'放大读原生道。可拖动蓝线调区间、绿线调背景，松开重拟合。');
+  $('peak-summary').textContent=peakSummary(t);
+  $('trace-support').textContent=supportText(t);
+  $('peak-summary').title=t?'单位为原生道。点击曲线下方的拟合结果查看所有并列峰。':'';
   if(!t){$('trace-desc').textContent='TRPL';return;}
-  const v=t.values, n=v.used_components||t.settings.components;
+  const v=t.values, candidate=candidateOf(t), n=candidate?.components||v.used_components||t.settings.components;
   const desc=t.source==='map'?'整图原结果'+(t.settings.radius?' · 邻域':''):
     app.point.roi?'选区求和':t.settings.radius?'邻域求和':'单点';
   const compare=t.settings.model_choice==='bic'&&t.settings.components>1;
@@ -229,19 +296,24 @@ function drawDecay(window=null) {
   $('trace-desc').textContent=desc+' · '+int(t.total);
   $('trace-desc').title=compare?'同窗择优 · 最多 '+t.settings.components+' 阶；未选中的分量留空。':'当前空间范围内的总光子数。';
   let text;
-  if(v.valid) {
+  if(candidate){
+    text=`<span class="candidate-tag" title="${htmlEscape(candidateSummary(t))}">${candidate.status===4?'触界':'退化'}候选 · ${candidate.status}${candidate.last_iteration?' · 未收敛·末次迭代':''}</span>`+
+      `<span class="fit-tau">τᵢ <b>${num(v.tau_int)} ns</b></span><span class="minor">τₐ <b>${num(v.tau_amp)} ns</b></span>`+
+      `<span class="bg-result">背景/道 <b>${num(v.background)}</b></span>`;
+  }else if(v.valid) {
     const tau=projected?'外推 τ':n===1?'τ':'τᵢ';
-    text=(compare?`<span class="chosen-order" title="采用阶数 / 请求上限；详情可比较各阶 BIC">选 ${n}/${t.settings.components} 阶</span>`:'')
+    text=(compare?`<span class="chosen-order" title="采用阶数 / 请求上限，可在实验性功能的扩展诊断中比较 BIC">选 ${n}/${t.settings.components} 阶</span>`:'')
       +`<span class="fit-tau">${tau}<b>${num(projected?v.tau_export_int:v.tau_int)} ns</b></span>`;
     if(projected)text+=`<span title="原生门起点强度加权寿命">τᵢ <b>${num(v.tau_int)} ns</b></span>`;
-    else if(n===1)text+=`<span>标准误 <b>${num(v.tau_se_1,3)}</b></span>`;
+    else if(n===1)text+=t.settings.tau_fix?.[0]?'<span>τ 已固定</span>':`<span>标准误 <b>${num(v.tau_se_1,3)}</b></span>`;
     else text+=`<span>τₐ <b>${num(v.tau_amp)} ns</b></span>`;
     text+=`<span class="minor">${weighted?'WLS':'D'}/ν <b>${num(weighted?v.wls_reduced:v.quality,3)}</b></span><span class="bg-result" title="当前空间求和范围内，每原生时间道的期望背景计数">背景/道 <b>${num(v.background,4)}</b></span>`;
     const check=t.background_check;
     text+=`<span class="minor quiet" title="拟合窗口内的原生零计数道">零道 <b>${int(check.zero_bins)}/${t.settings.stop-t.settings.start}</b></span>`;
-    if(Array.from({length:n},(_,i)=>i+1).some(i=>v['tau_se_'+i]>=.5*v['tau_'+i]))
+    if(v.reliability===1)text+=`<span class="bad" title="${htmlEscape(warnings(v.warning_flags))}">需复核</span>`;
+    else if(Array.from({length:n},(_,i)=>i+1).some(i=>v['tau_se_'+i]>=.5*v['tau_'+i]))
       text+='<span class="bad" title="至少一个寿命分量的标准误不小于该寿命的一半">弱约束</span>';
-  } else text=`<span class="bad">${htmlEscape(t.reason)}</span><span>查看拟合详情</span>`;
+  } else text=`<span class="bad">无解 · ${v.status} · ${htmlEscape(t.reason)}</span><span>查看拟合详情</span>`;
   if(t.background_check.pooled_reference?.drift)text+='<span class="bad">全图暗窗有趋势</span>';
   if(t.gate_check.before_peak)text+='<span class="bad">起点早于局部峰</span>';
   $('details').innerHTML=text+'<i data-icon="right"></i>';icons($('details'));
@@ -266,6 +338,10 @@ async function refreshMap(slot) {
   const result=await post('image',{key,normalized:!!style.normalized,bins:app.histBins});
   if(request!==mapRequests[slot]||epoch!==app.ws.epoch||rev!==app.ws.rev)return;
   const map=decodeMap(result);applyStyle(map,style,app.meta.palettes);
+  if(key==='reliability'||key==='converged'){
+    map.classCounts=[0,0,0];
+    for(const v of map.data)if(Number.isInteger(v)&&v>=0&&v<=2)map.classCounts[v]++;
+  }
   app.maps[slot]=map;
   btn.disabled=false;fig.disabled=false;btn.querySelector('.swatch').style.background=gradient(map.lut);
   $(slot?'r-unit':'l-unit').textContent=unitFor(map);
@@ -274,22 +350,47 @@ async function refreshMap(slot) {
   await refreshHist(map);
 }
 
-function windowLabels() {
-  const cfg=app.cfg, bin=app.units==='bin';
-  const t=app.trace;
-  const matches=t&&t.settings.gate_mode===cfg.gate_mode&&(t.source!=='map'||!dirty());
-  const a=cfg.gate_mode!=='manual'&&matches?t.settings.start:cfg.start, b=cfg.stop;
+function nsValue(bin){
+  return Number((bin*app.ws.dt).toPrecision(14));
+}
+function inputBin(id){
+  const value=$(id).valueAsNumber/(app.units==='ns'?app.ws.dt:1);
+  return Math.round(value+Number.EPSILON*Math.abs(value)*2);
+}
+function stepLabel(rebin){
+  const ns=app.ws.dt*rebin;
+  return ns<1?num(ns*1000,7)+' ps':num(ns,7)+' ns';
+}
+function showResolution(rebin){
+  const other=app.ws.n===1024&&![1,2,4,8].includes(rebin);
+  $('time-step').textContent=(other?app.ws.n/rebin+' 道 · ':'')+stepLabel(rebin);
+  $('rebin').title='所有支持的分组 · '+app.ws.n/rebin+' 道，'+stepLabel(rebin);
+  seg('common-res',rebin);
+}
+function displayWindow(a,b,write=true){
+  const bin=app.units==='bin';
   for(const k of ['start','stop']) {
     const el=$(k);
     const [lo,hi]=app.ws.meta.active_bins||[0,app.ws.n];
-    el.min=bin?lo:+((lo*app.ws.dt).toFixed(7));
-    el.max=bin?hi:+((hi*app.ws.dt).toFixed(7));
+    el.min=bin?lo:nsValue(lo);
+    el.max=bin?hi:nsValue(hi);
     const native=k==='start'?a:b;
-    el.step=bin?'1':'any';el.value=bin?native:+((native*app.ws.dt).toFixed(7));
+    el.step=bin?'1':'any';
+    if(write)el.value=bin?native:nsValue(native);
+    el.title=`${nsValue(native)} ns · 第 ${native} 道${k==='start'?'（含）':'（不含）'}`;
   }
   $('window-caption').textContent=bin
     ? `${num(a*app.ws.dt,5)}–${num(b*app.ws.dt,5)} ns`
     : `[${a}, ${b}) bin`;
+}
+function windowLabels() {
+  const cfg=app.cfg,t=app.trace;
+  if(document.activeElement?.dataset.gateEditing)return;
+  const matches=t&&t.settings.gate_mode===cfg.gate_mode&&(t.source!=='map'||!dirty());
+  const a=cfg.gate_mode!=='manual'&&matches?t.settings.start:cfg.start;
+  displayWindow(a,cfg.stop);
+  $('gate-policy').textContent=cfg.gate_mode==='manual'?'全图共用':cfg.gate_mode==='shared'?'全图峰后':'逐点跟峰';
+  $('gate-policy').title=gateNames[cfg.gate_mode]+' · 点击查看寻峰设置';
   $('window-caption').title='原生道从 0 起，含起点不含终点。输入 T₁ 或在曲线上拖动切换到手动共用区间。';
   if(matches&&cfg.gate_mode!=='manual'&&t.gate_check.start==null)
     $('window-caption').textContent='自动门不可用，请手选';
@@ -306,23 +407,25 @@ function showEdgeHint() {
   $('edge-hint').title=`未找到已核实的采集边界。这可能是填充，也可能有真实零计数。仅试改当前拟合终点，不影响强度、原始数据和相量。请核对 SET。`;
 }
 function minimumGroups(cfg){
-  return 2*(cfg.model_choice==='bic'?1:cfg.components)+1+(cfg.background==null?1:0);
+  const fixed=[...(cfg.tau_fix||[]),...(cfg.amp_fix||[])].filter(Boolean).length;
+  return 2*(cfg.model_choice==='bic'?1:cfg.components)+1+(cfg.background==null?1:0)-fixed;
 }
 function methodLabel(cfg){
   const wls=cfg.loss==='measured_wls';
-  $('protocol-open').textContent=(wls?'实测加权':'Poisson')+(cfg.export_axis?' · 外推':'')+' · 选窗与对照';
-  $('protocol-open').dataset.active=String(wls||!!cfg.export_axis);
+  $('backend').options[2].textContent=cudaHint(app.meta.cuda,app.ws,cfg);
+  $('loss').value=cfg.loss;
   $('model-choice').options[0].disabled=wls||cfg.export_axis;
   if(wls||cfg.export_axis)$('model-choice').value='strict';
 }
 function showOrder() {
   const k=+$('components').querySelector('.active').dataset.value;
-  $('order-options').hidden=k<2;
-  $('model-choice').options[0].textContent='同窗择优 · 1–'+k+' 阶 BIC';
+  $('order-options').hidden=k<2||$('model-choice').value!=='bic';
+  $('model-choice').options[0].textContent='实验 · 同窗择优 1–'+k+' 阶 BIC';
   $('model-choice').options[1].textContent='固定'+orderName(k)+' · 不降阶';
 }
 function showBackground() {
   const mode=$('bg-mode').value;
+  $('background-label').textContent={joint:'联合估计',reference:'参考暗窗',fixed:'固定背景'}[mode];
   const [lo,hi]=app.ws.meta.active_bins||[0,app.ws.n];
   $('bg-ref').hidden=mode!=='reference';
   $('bg-fix').hidden=mode!=='fixed';
@@ -337,47 +440,133 @@ function showBackground() {
     fixed:'每像素每原生道。手设用于试算；定量请用独立标定值。',
   }[mode];
 }
+function showPeakOptions(){
+  const mode=$('gate-mode').value,independent=independentGate(mode);
+  $('peak-offset').disabled=!independent;
+  if(!independent)$('peak-offset').value='0';
+  $('peak-help').textContent='均为原生道。留空取有效采集区，固定组从 ADC 零点对齐。'+
+    (independent?'T₁ = 所选峰道或组首 + 偏移。':mode==='shared'?'全图参考峰按此区间搜索。':'仅更新独立峰位诊断，当前 T₁ 沿用原策略。');
+}
 function applyControls() {
   const cfg=app.cfg;
-  seg('components',cfg.components);seg('units',app.units);
+  parameters.load(cfg);
+  seg('components',cfg.components);seg('units',app.units);seg('yscale',app.yscale);
   $('model-choice').value=cfg.model_choice||'strict';methodLabel(cfg);showOrder();
   $('gate-mode').value=cfg.gate_mode||'manual';
+  const [lo,hi]=app.ws.meta.active_bins||[0,app.ws.n];
+  $('peak-start').min=lo;$('peak-start').max=hi-1;
+  $('peak-stop').min=lo+1;$('peak-stop').max=hi;
+  $('peak-start').value=cfg.peak_start??'';$('peak-stop').value=cfg.peak_stop??'';
+  $('peak-rebin').value=cfg.peak_rebin??'';$('peak-rebin').max=app.ws.n;
+  $('reference-radius').value=cfg.reference_radius??16;
+  $('reference-radius').max=Math.max(16,app.ws.n);
+  $('peak-offset').min=-app.ws.n;$('peak-offset').max=app.ws.n;
+  $('peak-offset').value=cfg.peak_offset??0;
+  showPeakOptions();
   $('rebin').value=cfg.rebin;$('radius').value=cfg.radius;$('backend').value=cfg.backend;
+  showResolution(cfg.rebin);
   $('min-counts').value=cfg.min_counts;$('background').value=cfg.background??'';
   $('bg-mode').value=cfg.background!=null?'fixed':cfg.background_start!=null?'reference':'joint';
   $('bg-start').value=cfg.background_start??'';$('bg-stop').value=cfg.background_stop??'';
   showBackground();
   $('tau-min').value=cfg.tau_min_ns??'';$('tau-max').value=cfg.tau_max_ns??'';
-  $('iterations').value=cfg.max_iter;app.radius=cfg.radius;windowLabels();
+  $('amp-min').value=cfg.amp_min??'';$('amp-max').value=cfg.amp_max??'';
+  $('bounds-policy').value=cfg.bounds_policy??'wide';
+  $('iterations').value=cfg.max_iter;app.radius=cfg.radius;windowLabels();syncEngine();
 }
+function syncEngine(){
+  if(!app.ws?.has_trace)return '';
+  const cfg=app.cfg,iss=cfg.engine==='iss';
+  $('engine').value=cfg.engine||'native';
+  const enabled=!!app.ws.engines?.enabled,issues=iss?issIssues(cfg,app.ws):[];
+  const reason=iss&&!enabled?'ISS 尚未启用。请先配置本机组件。':issues.join('。');
+  $('engine-config').textContent=enabled?'ISS 已启用':'配置 ISS';
+  $('engine-config').classList.toggle('connected',enabled);
+  $('engine-config').title=enabled?'管理本次会话的本机组件':'选择并启用本机原厂组件';
+  $('engine-notice').hidden=!iss;
+  $('engine-notice').textContent=reason||'CPU · 实测加权 · 手动共用窗';
+  $('engine-notice').classList.toggle('problem',!!reason);
+  $('engine-align').hidden=!issues.length;
+  $('engine-align').textContent=issues.length===1&&(cfg.start%cfg.rebin||cfg.stop%cfg.rebin)?'对齐完整组':'应用兼容设置';
+  $('loss').disabled=iss&&cfg.loss==='measured_wls';
+  $('backend').disabled=iss&&cfg.backend==='cpu';
+  $('gate-mode').disabled=iss&&cfg.gate_mode==='manual';
+  $('gate-policy').disabled=$('peak').disabled=iss;
+  $('bg-mode').querySelector('[value=reference]').disabled=iss&&cfg.background_start==null;
+  $('units').querySelector('[data-value=bin]').disabled=iss;
+  if(iss&&app.units!=='ns'){app.units='ns';seg('units','ns');windowLabels();}
+  return reason;
+}
+function blockEngine(reason){
+  clearTimeout(traceTimer);pointRequest++;app.invalidSettings=true;
+  app.trace=null;drawDecay();runStatus();
+  $('details').textContent='ISS 未运行 · '+reason;
+  $('parameter-state').textContent=reason;
+  $('parameter-state').classList.add('failed');
+  return false;
+}
+function changeEngineSettings(cfg){
+  if(!app.ws?.has_trace||app.job)return;
+  setTraceSource('live');
+  app.cfg=cfg;app.units='ns';app.trace=null;app.invalidSettings=false;
+  applyControls();paramsChanged();
+}
+function engineDialog(){
+  if(app.job||app.loading)return;
+  configureEngine({...workspaceContext(),changed:()=>{
+    syncEngine();
+    if(app.cfg.engine==='iss')paramsChanged();
+  }});
+}
+click('engine-config',engineDialog);
+click('engine-align',()=>alignEngine(workspaceContext(),changeEngineSettings));
+on('engine','change',()=>{
+  const next=$('engine').value;
+  const start=app.trace?.source==='live'?app.trace.gate_check.start:null;
+  app.cfg={...app.cfg,engine:next};
+  if(next==='iss')app.issStart=start;
+  setTraceSource('live');
+  clearTimeout(traceTimer);pointRequest++;app.trace=null;drawDecay();
+  paramsChanged();syncEngine();
+});
 function readControls(report=true) {
   if(!app.ws?.has_trace)return true;
+  showPeakOptions();
   const nullable=id=>$(id).disabled||$(id).value===''?null:$(id).valueAsNumber;
   if(!(report?$('controls').reportValidity():$('controls').checkValidity())){
     clearTimeout(traceTimer);pointRequest++;app.invalidSettings=true;
     app.trace=null;drawDecay();runStatus();
     $('details').textContent='请补全左侧拟合参数，当前曲线未更新';
+    $('parameter-state').textContent='参数不完整，请核对标记的输入项。';
     return false;
   }
   app.invalidSettings=false;
-  const endpoint=id=>Math.round($(id).valueAsNumber/(app.units==='ns'?app.ws.dt:1));
   const mode=$('gate-mode').value;
-  const nominal=nominalStart(app.ws,mode,+$('rebin').value);
-  const cfg={...app.cfg,gate_mode:mode,start:mode==='manual'?endpoint('start'):nominal,stop:endpoint('stop'),
+  const nominal=nominalStart(app.ws,mode,+$('rebin').value,+$('peak-offset').value);
+  const cfg={...app.cfg,gate_mode:mode,start:mode==='manual'?inputBin('start'):nominal,stop:inputBin('stop'),
     components:+$('components').querySelector('.active').dataset.value,
-    model_choice:$('model-choice').value,
+    engine:$('engine').value,bounds_policy:$('bounds-policy').value,
+    model_choice:$('model-choice').value,loss:$('loss').value,...parameters.read(),
+    peak_start:nullable('peak-start'),peak_stop:nullable('peak-stop'),peak_rebin:nullable('peak-rebin'),
+    peak_offset:+$('peak-offset').value,reference_radius:+$('reference-radius').value,
     rebin:+$('rebin').value,radius:+$('radius').value,backend:$('backend').value,
     min_counts:$('min-counts').valueAsNumber,background:nullable('background'),
     background_start:nullable('bg-start'),background_stop:nullable('bg-stop'),
     tau_min_ns:nullable('tau-min'),tau_max_ns:nullable('tau-max'),
+    amp_min:nullable('amp-min'),amp_max:nullable('amp-max'),
     max_iter:$('iterations').valueAsNumber};
   cfg.occupied_stop=Boolean(cfg.occupied_stop&&app.ws.meta.occupied_span?.[1]===cfg.stop);
-  if(cfg.export_axis&&(cfg.gate_mode!=='manual'||cfg.start%cfg.rebin||cfg.stop%cfg.rebin)){
+  if(cfg.engine!=='iss'&&cfg.export_axis&&(cfg.gate_mode!=='manual'||cfg.start%cfg.rebin||cfg.stop%cfg.rebin)){
     cfg.export_axis=false;
     say('区间已不是共用的完整时间组，已关闭额外的外推层。拟合方法保持不变。',true);
   }
-  methodLabel(cfg);
-  app.cfg=cfg;app.radius=cfg.radius;
+  methodLabel(cfg);showOrder();showResolution(cfg.rebin);
+  app.cfg=cfg;app.radius=app.traceSource==='map'?app.ws.fit.settings.radius:cfg.radius;
+  const reason=syncEngine();
+  if(reason){
+    if(report)say(reason,true);
+    return blockEngine(reason);
+  }
   windowLabels();runStatus();drawMaps();
   return true;
 }
@@ -385,9 +574,43 @@ function paramsChanged() {
   if(!app.ws?.has_trace||app.loading||app.job)return;
   if(!readControls(false))return;
   setTraceSource('live');
+  parameters.render(null);
   schedulePoint();
 }
+function syncPoor(){
+  $('mark-poor').setAttribute('aria-pressed',String(!!app.markPoor));
+  $('bad-color').value=app.badColor||'#ff2d87';
+  $('mark-poor').title=app.markPoor?'还原参数配色，计数与统计不变':'用标记色显示拟合不良点，不改变数值与统计';
+}
+click('mark-poor',()=>{app.markPoor=!app.markPoor;syncPoor();drawMaps();});
+on('bad-color','input',()=>{app.badColor=$('bad-color').value;drawMaps();});
+function showCandidates(){
+  const fit=app.ws?.fit;
+  const panel=$('candidate-controls'),toggle=$('include-candidates');
+  panel.hidden=!fit||!app.ws.has_trace;
+  if(panel.hidden)return;
+  const enabled=!!fit.include_candidates;
+  syncPoor();
+  panel.classList.toggle('including',enabled);
+  toggle.checked=enabled;
+  toggle.disabled=!!app.job||(!fit.candidate_count&&!enabled);
+  $('candidate-policy').textContent=enabled?'含候选 · 状态不变':'仅有效点 · 候选仍可回放';
+  $('candidate-counts').textContent=`有效 ${int(fit.valid)}　候选 ${int(fit.candidate_count)}（未收敛·末次迭代 ${int(fit.last_iteration_count)}）　无解 ${int(fit.unavailable_count)}`;
+}
+on('include-candidates','change',async e=>{
+  if(app.job||app.loading||!app.ws?.fit)return showCandidates();
+  const include=e.target.checked,key=layerFor(1),comparison=app.ws.comparison;
+  block('正在更新地图与直方图…');
+  try{
+    const data=await post('candidates',{include_candidates:include});
+    app.histResult={};
+    await layerUpdate(data,key);
+    if(comparison&&!app.ws.comparison)say('候选范围已改变，原参考图对照已清除。');
+  }catch(err){error(err);}
+  finally {showCandidates();block();}
+});
 function runStatus() {
+  showCandidates();
   const run=app.ws.fit, el=$('run-note');
   if(app.job)return;
   const n=app.ws.height*app.ws.width;
@@ -395,6 +618,10 @@ function runStatus() {
     $('device').textContent='数值图工作台';$('timing').textContent=`${app.ws.meta.bit_depth} 位源文件 · 原生像素`;
     return;
   }
+  const evaluation=evaluationOnly(app.cfg);
+  $('fit-map').querySelector('span').textContent=evaluation?'评估全图':'拟合全图';
+  $('empty-run').textContent=evaluation?'评估全图':'拟合全图';
+  $('fit-point').querySelector('span').textContent=(evaluation?'评估':'拟合')+(app.point.roi?'选区总和':'单点');
   el.className='run-note';
   el.title='';
   if(dirty()) {el.textContent='新参数仅用于选点，请重新拟合全图';el.classList.add('attention');}
@@ -407,13 +634,16 @@ function runStatus() {
     }
     el.classList.add(run.valid===n?'good':'attention');
   } else el.textContent=`当前通道 · ${int(n)} 个像素`;
-  $('device').textContent=run?(run.backend==='none'?'无可用拟合门':'全图 '+run.backend.toUpperCase()):(app.meta.cuda?'CUDA 可用':'CPU 可用');
+  if(evaluation)el.textContent='固定模型评估 · '+el.textContent;
+  $('device').textContent=run?(run.backend==='none'?'无可用拟合门':'全图 · '+engineName(run.settings)+' · '+run.backend.toUpperCase()):
+    engineName(app.cfg)+' · '+(app.cfg.engine==='iss'?'CPU':app.meta.cuda?'CUDA 可用':'CPU');
   $('device').title=run?.note||app.meta.cuda_note;
   $('timing').textContent=`原生 ${num(app.ws.dt*1000,6)} ps/bin · ${app.ws.n} 道`;
 }
 function pointData(){return {point:app.point,settings:app.cfg,trace_source:app.traceSource};}
 function setTraceSource(source) {
   app.traceSource=source==='map'&&app.ws?.fit&&!app.point.roi?'map':'live';
+  app.radius=app.traceSource==='map'?app.ws.fit.settings.radius:app.cfg.radius;
   seg('trace-source',app.traceSource);
   $('trace-source').querySelector('[data-value="map"]').disabled=!app.ws?.fit||!!app.point.roi;
 }
@@ -425,7 +655,7 @@ function pointFields() {
     $('area-text').textContent=`选区 ${roi[2]-roi[0]+1} × ${roi[3]-roi[1]+1} px`;
     $('area-text').title=`X ${roi[0]}–${roi[2]}，Y ${roi[1]}–${roi[3]}（含端点） · 拟合选区和，不裁剪全图；Esc 取消`;
   }
-  $('fit-point').querySelector('span').textContent=roi?'拟合选区总和':'拟合单点';
+  $('fit-point').querySelector('span').textContent=(evaluationOnly(app.cfg)?'评估':'拟合')+(roi?'选区总和':'单点');
   if(!app.ws.has_trace){
     const m=app.maps[app.active]||app.maps[0], value=m?.data[app.point.y*app.ws.width+app.point.x];
     $('tiff-selection').textContent=`X ${app.point.x}, Y ${app.point.y} · ${num(value,7)} ${unitFor(m)}`;
@@ -434,15 +664,21 @@ function pointFields() {
 }
 async function getPoint() {
   if(!app.ws?.has_trace||(app.invalidSettings&&app.traceSource==='live'))return;
+  if(app.traceSource==='live'){
+    const reason=syncEngine();
+    if(reason)return blockEngine(reason);
+  }
   clearTimeout(traceTimer);
   const request=++pointRequest, epoch=app.ws.epoch;
   try {
     const result=await post('point',pointData());
     if(request!==pointRequest||epoch!==app.ws.epoch)return;
-    app.trace=result;windowLabels();drawDecay();
+    app.trace=result;app.radius=result.settings.radius;windowLabels();drawDecay();drawMaps();
   } catch(e) {
     if(request===pointRequest&&epoch===app.ws.epoch) {
       app.trace=null;drawDecay();$('details').textContent='无法拟合 · '+e.message;
+      $('parameter-state').textContent='无法拟合 · '+e.message;
+      $('parameter-state').classList.add('failed');
       error(e);
     }
   }
@@ -466,7 +702,29 @@ function updateLayerList(preferred) {
   const list=app.ws.metrics.filter(m=>m.key!==app.ws.native[0].key);
   document.body.classList.toggle('single-plane',!app.ws.has_trace&&!list.length);
   const key=[preferred,'tau_int','mean_arrival',list[0]?.key].find(k=>list.some(m=>m.key===k));
-  options($('layer'),list.length?list.map(m=>[m.key,m.label]):[['','寿命图']],key);
+  const layer=$('layer');
+  if(list.length&&app.ws.has_trace){
+    const pending=new Map(list.map(m=>[m.key,m]));
+    layer.replaceChildren();
+    const group=(label,keys)=>{
+      const g=document.createElement('optgroup');
+      g.label=label;
+      for(const k of keys){
+        const m=pending.get(k);
+        if(!m)continue;
+        g.append(new Option(m.label,k));
+        pending.delete(k);
+      }
+      if(g.childElementCount)layer.append(g);
+    };
+    group('寿命与振幅',['tau_int','tau_amp','tau_1','tau_2','tau_3','amp_1','amp_2','amp_3']);
+    group('分量占比',['fraction','alpha','window_fraction'].flatMap(p=>[1,2,3].map(i=>p+'_'+i)));
+    group('计数与拟合',['counts','background','wls_reduced','quality','status','valid','evaluation_only',
+      'gate_start','support_pixels','used_components','candidate_mask','candidate_included','last_iteration_mask']);
+    group('其他图层',list.filter(m=>!requiresFit(m.key)||m.key.includes('__')).map(m=>m.key));
+    group('实验性 · 扩展诊断',[...pending.keys()]);
+    layer.value=key;
+  }else options(layer,list.length?list.map(m=>[m.key,m.label]):[['','寿命图']],key);
   $('layer').disabled=!list.length;
   $('hist-source').querySelector('[data-value="1"]').disabled=!list.length;
   setTraceSource(app.traceSource);
@@ -486,7 +744,9 @@ async function layerUpdate(data,preferred) {
 }
 function lockJob(job) {
   app.job=job;const busy=Boolean(job);
-  for(const id of ['open','settings','compare','clear-reference','reset','fit-fields','fit-point','export','empty-run'])
+  showCandidates();
+  for(const id of ['open','settings','compare','clear-reference','reset','fit-fields','fit-point','export','empty-run',
+    'paper','workspace','flim-phasor','correlation','experiment-menu'])
     $(id).disabled=busy;
   $('fit-map').hidden=busy||!app.ws.has_trace;$('cancel').hidden=!busy;$('progress').hidden=!busy;
   $('cancel').disabled=false;$('progress').value=0;
@@ -509,11 +769,12 @@ async function poll(job) {
       reportJob(result);
     }
     if(result.stage==='done') {
-      const old=layerFor(1);
-      const prefer=result.fit.settings.export_axis?'tau_export_int':app.ws.fit?old:'tau_int';
+      const prefer=result.fit.settings.export_axis?'tau_export_int':'tau_int';
       await layerUpdate(result,prefer);
       if(app.traceSource==='map')await getPoint();
-      if(!result.fit.valid)say('没有像素通过检查。请查看状态码图并调整窗口、模型或计数阈值。',true);
+      if(!result.fit.valid)say(result.fit.candidate_count?
+        '没有有效点。可点击右图回放异常候选，或切换“包含有限候选”。':
+        '没有像素通过检查。请查看状态码图并调整窗口、模型或计数阈值。',true);
       else if(result.fit.backend.includes('cpu')&&app.meta.cuda&&app.cfg.backend==='auto') say(result.fit.note,true);
     } else if(result.stage==='cancelled') say('已取消，保留此前完成的图层。');
     else say(result.error,true);
@@ -524,7 +785,7 @@ async function runMap() {
   if(app.job||!app.ws.has_trace||!readControls())return;
   lockJob({job:-1});
   try {
-    const job=await post('run',{settings:app.cfg});
+    const job=await post('run',{settings:app.cfg,include_candidates:true});
     lockJob(job);poll(job);
   } catch(e){lockJob(null);error(e);}
 }
@@ -547,11 +808,11 @@ function showFrameControls(ws) {
   $('frame-next').disabled=current===count;
   $('frame-caption').textContent=ws.channels[ws.channel]+' · 第 '+current+' / '+count+' 帧';
 }
-async function activate(workspace,fromFrame=false) {
+async function activate(workspace,fromFrame=false,restoring=false) {
   const request=++serial;
   const previous=fromFrame?{point:app.point,cfg:app.cfg,meta:app.ws.meta,valid:!app.invalidSettings}:null;
   clearTimeout(traceTimer);pointRequest++;
-  Object.assign(app,{ws:workspace,invalidSettings:false,trace:null,maps:[null,null],geo:[null,null],zoom:1,
+  Object.assign(app,{ws:workspace,invalidSettings:false,trace:null,maps:[null,null],geo:[null,null],zoom:1,paperPoints:[],
     focus:null,styles:{},figures:{},histSettings:{},histResult:{},viewport:null,traceSource:'live',active:0,point:{x:Math.floor(workspace.width/2),y:Math.floor(workspace.height/2)}});
   const ws=workspace;
   histRequests={};
@@ -575,8 +836,11 @@ async function activate(workspace,fromFrame=false) {
   showFrameControls(ws);
   $('px').max=ws.width-1;$('py').max=ws.height-1;
   app.cfg={...(ws.running?.settings||ws.fit?.settings||ws.defaults)};
+  app.issStart=null;app.markPoor=false;app.badColor='#ff2d87';syncPoor();
+  parameters.expand(false);
   app.edgeBefore=null;
-  if(ws.has_trace&&!ws.running&&!ws.fit)app.cfg.model_choice='bic';
+  if(!fromFrame)app.units='ns';
+  $('flim-phasor').hidden=!ws.has_trace&&$('tiff-phasor').hidden;
   delete app.cfg.dt_ns;
   if(previous){
     // Same verified geometry. Carry the point/ROI and matched settings,
@@ -586,23 +850,31 @@ async function activate(workspace,fromFrame=false) {
         JSON.stringify(previous.meta.active_bins)===JSON.stringify(ws.meta.active_bins)){
       app.cfg={...previous.cfg};
       if(app.cfg.gate_mode!=='manual'){
-        app.cfg.start=nominalStart(ws,app.cfg.gate_mode,app.cfg.rebin);
+        app.cfg.start=nominalStart(ws,app.cfg.gate_mode,app.cfg.rebin,app.cfg.peak_offset);
       }
     }else say('本帧已重新检查采集边界并恢复默认参数，请核对拟合窗口。');
+    app.cfg.components=previous.cfg.components;
+    app.cfg.engine=previous.cfg.engine||'native';
+    app.cfg.model_choice='strict';
   }
-  if(!ws.running&&!ws.fit&&ws.meta.synthetic&&ws.channels.length===2)app.cfg.components=2;
+  app.traceView={grid:ws.defaults?.rebin??1,rate:false,residual:'raw',showBackground:true};
+  $('gate-settings').open=ws.has_trace&&app.cfg.gate_mode!=='manual';
+  $('peak-options').open=independentGate(app.cfg.gate_mode);
   options($('rebin'),ws.resolutions.map(({res,rebin})=>[rebin,
-    `${res} 道 · ${num(ws.dt*rebin*1000,5)} ps${rebin===1?'（原生）':' / ×'+rebin}`]),app.cfg.rebin);
+    `${res} 道 · ${stepLabel(rebin)}${rebin===1?'（原生）':' / ×'+rebin}`]),app.cfg.rebin);
+  $('common-res').hidden=ws.n!==1024;
+  $('common-res').innerHTML=ws.n===1024?[128,256,512,1024].map(res=>
+    `<button type="button" data-value="${1024/res}" title="${stepLabel(1024/res)}">${res}</button>`).join(''):'';
   $('backend').options[0].textContent=app.meta.cuda?'自动 · CUDA 可用':'自动 · CPU';
   $('backend').options[2].disabled=!app.meta.cuda;
   $('backend').title=app.meta.cuda_note;
   app.select=app.point.roi?'area':'point';seg('select-mode',app.select);
   updateLayerList(ws.fit?.settings.export_axis?'tau_export_int':'tau_int');if(ws.has_trace)applyControls();pointFields();lockJob(null);
-  await Promise.all([refreshMap(0),refreshMap(1),getPoint()]);
+  await Promise.all([refreshMap(0),refreshMap(1),restoring?Promise.resolve():getPoint()]);
   if(request!==serial)return;
   setActive(0);pointFields();runStatus();
   if(ws.running) {lockJob(ws.running);poll(ws.running);}
-  else if(!app.meta.open_txt&&ws.meta.synthetic&&!(ws.meta.frame_count>1)&&!ws.fit&&ws.height*ws.width*ws.n<30e6)await runMap();
+  else if(!restoring&&app.cfg.engine!=='iss'&&!app.meta.open_txt&&ws.meta.synthetic&&!(ws.meta.frame_count>1)&&!ws.fit&&ws.height*ws.width*ws.n<30e6)await runMap();
 }
 async function switchData(promise,fromFrame=false) {
   if(app.job||app.loading)return;
@@ -710,7 +982,12 @@ on('frame-index','keydown',e=>{
 });
 for(const id of ['channel','series'])on(id,'change',()=>{
   const channel=+$('channel').value,series=$('series').valueAsNumber-1;
-  switchData(()=>post('select',{channel,series}));
+  const engine=app.cfg.engine;
+  switchData(async()=>{
+    const selected=await post('select',{channel,series});
+    if(engine==='iss'&&selected.has_trace)selected.defaults.engine=engine;
+    return selected;
+  });
 });
 on('bg-mode','change',()=>{showBackground();paramsChanged();});
 click('edge-use',()=>{
@@ -728,13 +1005,29 @@ click('edge-use',()=>{
   app.cfg.stop=use?hi:(app.edgeBefore??app.ws.defaults.stop);
   windowLabels();paramsChanged();
 });
-click('protocol-open',()=>{
+function protocolDialog(){
   if(!app.ws?.has_trace||app.loading||app.job)return;
   openProtocol({app,modal,post,dialog,num,htmlEscape,apply:settings=>{
     app.cfg=settings;app.edgeBefore=null;applyControls();paramsChanged();
     say('已应用到当前点；需要整图时请重新点击拟合。');
   }});
-});
+}
+function workspaceContext(){
+  return {app,modal,post,dialog,num,htmlEscape,activate,applyControls,move,paramsChanged,
+    runMap,setTraceSource,getPoint,updateLayerList,refreshMap,pointFields,drawDecay,drawMaps,
+    runStatus,readControls,say,error,layerFor,histSpec,dirty,isStale,seg,styleFor,refreshHist,parameters,syncBackground,
+    syncEngine,syncPoor,engineDialog,changeEngineSettings};
+}
+async function openTool(name){
+  if(!app.ws||app.loading||app.job)return;
+  if(name!=='openWorkspace'&&!readControls())return;
+  try{
+    const tools=await (name==='openPaper'?import('./paper.js'):import('./studio.js'));
+    await tools[name](workspaceContext());
+  }catch(e){error(e);}
+}
+click('workspace',()=>openTool('openWorkspace'));
+click('paper',()=>openTool('openPaper'));
 click('bg-tail',()=>{
   const span=app.ws.meta.occupied_span;
   if(span&&span[1]<app.ws.n&&!app.cfg.occupied_stop)
@@ -746,14 +1039,66 @@ click('bg-tail',()=>{
     return say('剩余衰减区太窄，请手动选择暗窗。',true);
   $('bg-start').value=a;$('bg-stop').value=hi;
   const stop=Math.round($('stop').valueAsNumber/(app.units==='ns'?app.ws.dt:1));
-  if(stop>a)$('stop').value=app.units==='ns'?+((a*app.ws.dt).toFixed(7)):a;
+  if(stop>a)$('stop').value=app.units==='ns'?nsValue(a):a;
   paramsChanged();
 });
-on('start','change',()=>{$('gate-mode').value='manual';paramsChanged();});
-on('gate-mode','change',()=>{paramsChanged();});
-for(const id of ['rebin','radius','backend','min-counts','stop','iterations','tau-min','tau-max','background','bg-start','bg-stop'])
+for(const id of ['start','stop']){
+  on(id,'input',()=>{
+    $(id).dataset.gateEditing='1';
+    if(!app.trace||!$('start').checkValidity()||!$('stop').checkValidity())return;
+    const a=inputBin('start'),b=inputBin('stop');
+    if(a>=b)return;
+    displayWindow(a,b,false);
+    drawTrace($('trace'),app,[a,b]);
+  });
+  on(id,'keydown',e=>{
+    if(e.key==='Enter'){e.preventDefault();$(id).blur();}
+    if(e.key==='Escape'){e.preventDefault();delete $(id).dataset.gateEditing;windowLabels();drawDecay();}
+  });
+  on(id,'blur',()=>{delete $(id).dataset.gateEditing;});
+  on(id,'change',()=>{
+    delete $(id).dataset.gateEditing;
+    if(id==='start')$('gate-mode').value='manual';
+    paramsChanged();
+  });
+}
+function changeResolution(value){
+  const mode=$('gate-mode').value;
+  if(mode!=='manual'&&+value!==app.cfg.rebin){
+    if(app.trace?.gate_check.start==null||app.traceSource==='map'&&dirty()){
+      $('rebin').value=app.cfg.rebin;showResolution(app.cfg.rebin);
+      return say('请先在即时曲线上指定可用区间。',true);
+    }
+    $('gate-mode').value='manual';
+    displayWindow(app.trace.settings.start,app.trace.settings.stop);
+    say('已锁定当前点的实际时间窗并切为全图共用。可在寻峰设置中重新启用跟峰。');
+  }
+  $('rebin').value=value;
+  paramsChanged();
+}
+group('common-res',changeResolution);
+on('rebin','change',()=>changeResolution($('rebin').value));
+click('gate-policy',()=>{
+  $('gate-settings').open=true;
+  $('gate-mode').focus();
+});
+on('gate-mode','change',()=>{
+  if(independentGate($('gate-mode').value))$('peak-options').open=true;
+  paramsChanged();
+});
+for(const id of ['radius','backend','min-counts','iterations','bounds-policy','tau-min','tau-max','amp-min','amp-max','background','bg-start','bg-stop',
+  'peak-start','peak-stop','peak-rebin','reference-radius','peak-offset'])
   on(id,'change',paramsChanged);
-group('components',()=>{showOrder();paramsChanged();});
+group('components',value=>{
+  const components=+value;
+  $('model-choice').value='strict';
+  parameters.load({...app.cfg,components,...resizeStarts(app.cfg,components)});
+  showOrder();paramsChanged();
+});
+on('loss','change',()=>{
+  $('model-choice').value='strict';
+  paramsChanged();
+});
 on('model-choice','change',paramsChanged);
 group('units',value=>{app.units=value;windowLabels();});
 group('yscale',value=>{app.yscale=value;drawDecay();});
@@ -766,7 +1111,10 @@ group('select-mode',value=>{
 });
 on('controls','submit',e=>{e.preventDefault();paramsChanged();});
 click('reset',()=>{
-  app.cfg={...app.ws.defaults,model_choice:'bic'};app.edgeBefore=null;applyControls();paramsChanged();
+  app.cfg={...app.ws.defaults,engine:app.cfg.engine||'native'};app.edgeBefore=null;app.units='ns';
+  parameters.expand(false);$('background-options').open=false;
+  $('gate-settings').open=$('peak-options').open=false;
+  applyControls();paramsChanged();
 });
 click('peak',()=>{
   $('gate-mode').value='local_after';
@@ -832,8 +1180,11 @@ for(const slot of [0,1]) {
     for(const m of app.maps)if(m) {
       const v=m.data[index];
       const order=orderAt(m,index);
-      const name=order?order.label+' · '+order.note:statusKey(m.key)?app.meta.statuses[v]:num(v,6)+' '+unitFor(m);
+      const name=order?order.label+' · '+order.note:mapValue(m,v,6)+' '+unitFor(m);
       lines.push(`${m.label}   ${name}${isStale(m.key)?'（上次）':''}`);
+      const tag=candidateTag(m,index);
+      if(tag&&slot===1&&m===app.maps[1])lines.push(tag+' · 点击回放，仍未通过筛查');
+      if(m.key==='warning_flags'&&!m.normalized&&v)lines.push(warnings(v));
     }
     showTip(e,lines.join('\n'));
   };
@@ -861,18 +1212,25 @@ function traceReadout(t,g,x,ws) {
   const labels=[`bin ${k} · ${num(k*ws.dt,6)} ns`];
   if(k<lo||k>=hi)return [...labels,'采集区外 · 非实测时间道'];
   labels.push('原生计数 '+int(t.raw[k]));
+  const displayed=g.bins.find(b=>b.i<=k&&b.stop>k);
+  if(displayed&&!g.native){
+    const d=displayed;
+    labels.push(`显示 [${d.i}, ${d.stop}) · ${d.u} 道 · ${num(d.y,6)} ${displayUnit(g)}`);
+    if(d.mu!=null)labels.push(`同支持模型 ${num(d.mu,6)} · 背景 ${num(d.bg,5)}`);
+  }
   if(k>=c.start&&k<c.stop){
     const j=Math.floor((k-c.start)/c.rebin),start=c.start+j*c.rebin,stop=Math.min(c.stop,start+c.rebin);
-    if(g.native&&t.values.valid)labels.push(`逐道模型 ${num(t.native_model[k],5)} · 残差 ${num(t.raw[k]-t.native_model[k],5)}`);
+    if(g.native&&hasModel(t))labels.push(`逐道模型 ${num(t.native_model[k],5)} · 残差 ${num(t.raw[k]-t.native_model[k],5)}`);
     labels.push(`拟合组 [${start}, ${stop}) · ${int(t.obs[j])} 计数`);
-    if(t.values.valid)labels.push(`组模型 ${num(t.model[j],5)} · 残差 ${num(t.residual[j],5)} · 背景 ${num(t.values.background*(stop-start),5)}`);
+    if(hasModel(t))labels.push(`组模型 ${num(t.model[j],5)} · 残差 ${num(t.residual[j],5)} · 背景 ${num(t.values.background*(stop-start),5)}`);
+    if(hasModel(t)&&g.kind!=='raw')labels.push(`${residualLabels[g.kind]} 残差 ${num(t.residuals?.[g.kind]?.[j],6)}`);
+    if(hasModel(t)&&g.kind==='raw'&&g.rate)labels.push('组残差/道 '+num(t.residual[j]/(stop-start),6));
     if(stop-start<c.rebin)labels.push(`短末组：按实际 ${stop-start} 道计算`);
   }else if(c.background_start!=null&&k>=c.background_start&&k<c.background_stop)labels.push('独立参考暗窗');
   else labels.push('衰减拟合范围外');
   if(g.block>1){
     const v=g.groups.find(v=>v.i<=k&&k<v.stop);
-    if(v)labels.push(`显示均值 [${v.i}, ${v.stop}) · ${num(v.y,5)} 计数/组 · ${v.zeros}/${v.size} 零组`);
-    if(v&&Number.isFinite(v.mu))labels.push(`均值模型 ${num(v.mu,5)} · 残差 ${num(v.residual,5)}`);
+    if(v)labels.push(`显示均值 [${v.i}, ${v.stop}) · ${num(v.y,5)} ${displayUnit(g)} · ${v.zeros}/${v.size} 零组`);
   }
   return labels;
 }
@@ -909,7 +1267,7 @@ function currentTrace(t){
   const {x,y,roi}=app.point,r=app.cfg.radius;
   const bounds=roi||[Math.max(0,x-r),Math.max(0,y-r),Math.min(app.ws.width-1,x+r),Math.min(app.ws.height-1,y+r)];
   return t.center[0]===x&&t.center[1]===y&&bounds.every((n,i)=>n===t.bounds[i])&&
-    Object.keys(app.cfg).every(k=>(k==='start'&&app.cfg.gate_mode!=='manual')||app.cfg[k]===t.settings[k]);
+    Object.keys(app.cfg).every(k=>(k==='start'&&app.cfg.gate_mode!=='manual')||sameSetting(app.cfg[k],t.settings[k]));
 }
 async function editTrace(changes,undo=false){
   if(!canEditTrace())return;
@@ -994,9 +1352,9 @@ function traceChange(d,e){
   return {gate};
 }
 function baseCaption(g,value){
-  const px=g.baseline.pixels;
-  return `B = ${num(value,6)} 计数/${g.native?'道':'整组（'+g.unit+' 道）'}\n`+
-    `${num(value/g.unit/px,6)} 计数/像素/原生道 · 共 ${int(px)} 像素`;
+  const px=g.background.pixels;
+  return `B = ${num(value,6)} 计数/${g.native||g.rate?'原生道':'整组（'+g.unit+' 道）'}\n`+
+    `${num(value/g.background.exposure/px,6)} 计数/像素/原生道 · 共 ${int(px)} 像素`;
 }
 function dragCaption(g,change){
   if(change.previewB!=null){
@@ -1012,7 +1370,7 @@ function stopDrag(){
   const {canvas,id}=drag;
   drag=null;
   if(canvas.hasPointerCapture(id))canvas.releasePointerCapture(id);
-  canvas.style.cursor='crosshair';hideTip();drawDecay();
+  canvas.style.cursor='crosshair';hideTip();windowLabels();drawDecay();
 }
 function bindTrace(canvas,detail=null){
   const geometry=()=>detail?detail.geo:app.traceGeo;
@@ -1039,6 +1397,7 @@ function bindTrace(canvas,detail=null){
       if(drag.canvas!==canvas||drag.id!==e.pointerId)return;
       if(g!==drag.g||drag.trace!==app.trace)return stopDrag();
       const change=traceChange(drag,e);
+      if(change.gate)displayWindow(...change.gate);
       drawTrace(canvas,app,change.gate,{...detail?.view,...change});
       hint(e,dragCaption(g,change));return;
     }
@@ -1069,7 +1428,7 @@ function bindTrace(canvas,detail=null){
       // A small upward movement inside the separate log-zero strip cannot
       // select a positive value. Do not silently switch auto B to fixed 0.
       if(change.inZeroStrip)return;
-      const background=+(change.previewB/g.unit/g.baseline.pixels).toPrecision(11);
+      const background=+(change.previewB/g.baseline.exposure/g.baseline.pixels).toPrecision(11);
       if(!Number.isFinite(background))return editNotice('该值超出数值范围。',true);
       editTrace({background,background_start:null,background_stop:null});
     }else {
@@ -1104,7 +1463,7 @@ click('trace-expand',()=>{
   modal('衰减曲线 · '+(readOnly?'整图原结果（只读）':'局部放大'),`
     <div class="inspect-controls">
       <label>显示方式<select id="trace-view"><option value="auto">自动概览</option>
-        <option value="fit">拟合组</option><option value="native">逐原生道</option>
+        <option value="fixed">固定组 · 无均值</option><option value="fit">拟合组核对 · 随 T₁</option><option value="native">逐原生道</option>
         <option value="mean4">4 组均值</option><option value="mean16">16 组均值</option></select></label>
       <label>纵轴<select id="trace-scale"><option value="log">对数</option><option value="linear">线性</option></select></label>
       <label>放大<select id="trace-zoom">${[1,2,4,8,16].map(z=>`<option value="${z}">×${z}</option>`).join('')}</select></label>
@@ -1112,17 +1471,37 @@ click('trace-expand',()=>{
       <label>平移时间轴<input id="trace-pan" type="range" min="0" step="1" value="0" aria-label="平移曲线"></label>
       <button class="button" id="trace-center">回到峰位</button>
     </div>
+    <div class="inspect-metrics">
+      <label>主图固定组宽<select id="trace-grid">${ws.resolutions.map(({rebin})=>`<option value="${rebin}">× ${rebin} 道</option>`).join('')}</select></label>
+      <label>纵轴单位<select id="trace-units"><option value="count">计数 · 实际组宽</option><option value="rate">计数率 · 每原生道</option></select></label>
+      <label>拟合组残差<select id="trace-residual">${Object.entries(residualLabels).map(([k,n])=>`<option value="${k}">${n}</option>`).join('')}</select></label>
+      <label>定位标记<select id="trace-mark"><option value="selected">本次定位峰</option><option value="local_peak">旧版局部峰</option><option value="raw">首个原生最高道</option><option value="group_peak">首个固定最高组</option><option value="pulse_peak">邻道支持峰</option><option value="reference_peak">全图参考峰</option><option value="start">实际 T₁</option></select></label>
+    </div>
     <div class="inspect-top">
       <span id="trace-window"></span>
       <div class="trace-actions" hidden>${$('trace-actions').innerHTML}</div>
-      <span class="legend"><i class="dot"></i>计数<i class="line"></i>总拟合<i class="base"></i>背景 B</span>
+      <span class="legend"><i class="dot"></i>实测<i class="line"></i>总模型</span>
+      <label class="trace-b"><input id="detail-show-background" type="checkbox">显示背景线</label>
     </div>
+    <div id="trace-candidate" class="candidate-tag" hidden></div>
     <div class="inspect-stage"><canvas id="trace-detail" aria-label="放大衰减曲线；左右键读原生道，拖绿线调背景，蓝线调区间" tabindex="0"></canvas><i id="trace-cross" hidden></i></div>
     <output id="trace-probe"></output>
-    <div class="hint">${readOnly?'整图曲线只读。切回「即时」可调整参数。':'左右拖蓝线调区间，上下拖绿线固定背景，松开后重拟合当前曲线。'}拖 Δ 零线调残差图高度。橙线为衰减信号加背景 B，Δ 为计数减模型。横短线表示均值，0 行标出零计数。仅切换视图不重拟合。</div>
+    <div class="hint" id="trace-formula"></div>
+    <div class="hint">${readOnly?'整图曲线只读。切回「即时」可调整参数。':'拖蓝线调区间，拖绿线固定背景，松开后重拟合。'}拖 Δ 零线调残差图高度。橙线为总拟合，多指数虚线为各分量。深蓝短线叠加均值，零计数单列。跨窗显示组不外推模型。显示组宽、单位、残差同步到主图，不改变拟合或导出。</div>
     <div class="note" id="trace-note"></div>`,true);
   const canvas=$('trace-detail'),pan=$('trace-pan'),start=$('trace-from');
-  const peak=()=>app.trace?.gate_check.local_peak??app.trace?.gate_check.measured_max??Math.floor(ws.n/2);
+  on('detail-show-background','change',toggleBackground);
+  syncBackground();
+  $('trace-grid').value=app.traceView.grid;
+  $('trace-units').value=app.traceView.rate?'rate':'count';
+  $('trace-residual').value=app.traceView.residual;
+  if(t.values.peak_bin==null)$('trace-mark').value='local_peak';
+  const marker=()=>{
+    const q=app.trace?.gate_check;
+    if($('trace-mark').value==='selected')return app.trace?.values.peak_bin;
+    return $('trace-mark').value==='raw'?q?.raw_peaks?.[0]:q?.[$('trace-mark').value];
+  };
+  const peak=()=>marker()??app.trace?.gate_check.measured_max??Math.floor(ws.n/2);
   let left=0,width=ws.n,bin=peak();
   const detail={canvas,geo:null,view:null,probe,render};
   inspector=detail;
@@ -1142,21 +1521,32 @@ click('trace-expand',()=>{
     left=clamp(Math.round(offset),0,ws.n-width);
     start.max=pan.max=ws.n-width;start.value=pan.value=left;
     start.disabled=pan.disabled=width===ws.n;
-    detail.view={mode:$('trace-view').value,scale:$('trace-scale').value,from:left,to:left+width};
+    detail.view={mode:$('trace-view').value,scale:$('trace-scale').value,from:left,to:left+width,marker:marker()};
+    $('trace-center').disabled=marker()==null;
     const g=detail.geo=drawTrace(canvas,app,null,detail.view);
+    const candidate=candidateOf(t);
+    $('trace-candidate').hidden=!candidate;
+    $('trace-candidate').textContent=candidate?[candidateSummary(t),...Array.from({length:candidate.components},(_,j)=>{
+      const i=j+1;
+      return `${i} · τ ${num(t.values['tau_'+i],6)} ns / A ${num(t.values['amp_'+i],6)} ${componentIssue(candidate,i)}`;
+    })].join('　|　'):'';
     if(!g||!t){
       $('trace-cross').hidden=true;
       $('trace-note').textContent=$('trace-probe').textContent=$('trace-window').textContent='';
       return;
     }
-    const units=g.native?'逐原生道':g.block===1?'按拟合组显示':`显示均值 ≤ ${g.block} 组`;
-    $('trace-window').textContent=`[${left}, ${left+width}) bin　·　${units}　·　${g.native?'计数/道':'计数/组'}`;
+    const units=g.audit?'拟合组核对':g.native?'逐原生道':`固定 ×${g.unit} 道`;
+    $('trace-window').textContent=`[${left}, ${left+width}) bin · ${units} · ${displayUnit(g)}${g.block>1?' · 均值 ≤ '+g.block+' 组':''}`;
+    const formula={raw:g.rate?'(y − μ) / 实际组宽':'y − μ',pearson:'(y − μ) / √μ',
+      deviance:'sign(y − μ) × √[2(y ln(y/μ) − y + μ)]',device:'(y − μ) / √max(y, 1)，保留末组'}[g.kind];
+    $('trace-formula').textContent=`Δ · ${residualLabels[g.kind]} = ${formula}。y 和 μ 取每个实际拟合组的计数与模型总量。${g.rate?'纵轴为每原生道计数，未按采集秒数换算。':''}`;
     const c=t.settings,check=t.background_check;
     const gate=t.gate_check.start==null?'无可用区间':`拟合 [${c.start}, ${c.stop})，每 ${c.rebin} 道一组，原生零道 ${check.zero_bins}/${c.stop-c.start}`;
     const kind={joint:'自动',reference:'参考暗窗',fixed:'固定'}[check.mode];
-    const b=g.baseline?baseCaption(g,g.baseline.value).replace('\n','，'):'';
-    const short=!g.native&&(c.stop-c.start)%c.rebin?'。短末组按实际宽度单独标记，不与前一点连线':'';
-    $('trace-note').textContent=[gateNames[c.gate_mode],gate,b&&kind+' '+b,!t.values.valid&&t.reason].filter(Boolean).join(' · ')+short;
+    const b=g.background?baseCaption(g,g.background.value).replace('\n','，'):'';
+    const short=(c.stop-c.start)%c.rebin;
+    $('trace-note').textContent=[gateNames[c.gate_mode],gate,short?'末拟合组 '+short+' 道':'',
+      b&&kind+' '+b,!t.values.valid&&t.reason,supportText(t),peakSummary(t)].filter(Boolean).join(' · ');
     probe(bin>=left&&bin<left+width?bin:left+Math.floor(width/2));
   }
   const center=k=>{bin=k;render(k-Math.ceil(ws.n/+$('trace-zoom').value)/2);};
@@ -1170,6 +1560,11 @@ click('trace-expand',()=>{
     if(next<left||next>=left+width)center(next);else probe(next);
   };
   for(const id of ['trace-view','trace-scale'])on(id,'change',()=>render());
+  for(const id of ['trace-grid','trace-units','trace-residual'])on(id,'change',()=>{
+    app.traceView={...app.traceView,grid:+$('trace-grid').value,rate:$('trace-units').value==='rate',residual:$('trace-residual').value};
+    drawDecay();
+  });
+  on('trace-mark','change',()=>{if(marker()==null)render();else center(marker());});
   on('trace-zoom','change',()=>center(bin));
   on('trace-pan','input',()=>render(+pan.value));
   on('trace-from','change',()=>render(Number.isFinite(start.valueAsNumber)?start.valueAsNumber:left));
@@ -1210,6 +1605,7 @@ function colors(slot) {
   const key=m.key, cat=isCategory(key);
   let style={...m.view};
   const entries=Object.entries(app.meta.palettes);
+  if(!app.meta.palettes[style.cmap])entries.unshift([style.cmap,{label:'当前科研绘图色板',rgb:m.lut}]);
   modal('色标 · '+m.label,`<div class="palette-grid">${entries.map(([id,p])=>
     `<button data-cmap="${id}"><span class="strip" style="background:${gradient(p.rgb)}"></span>${htmlEscape(p.label)}</button>`).join('')}</div>
     <div class="dual"><h3>显示范围</h3><span class="hint">${cat?'分类编码固定':htmlEscape(m.units)}</span></div>
@@ -1227,7 +1623,7 @@ function colors(slot) {
     const [lo,hi]=manual?[style.vmin,style.vmax]:autoRange({...m,histogram:m.raw_histogram||m.histogram,normalized:style.normalized},style.mode);
     $('vmin').value=lo;$('vmax').value=hi;
     $('vmin').disabled=$('vmax').disabled=!manual||cat;
-    $('normalize').disabled=cat;
+    $('normalize').disabled=cat||key==='warning_flags';
     for(const b of all('#range-mode button'))b.disabled=cat;
   }
   mark();
@@ -1304,7 +1700,7 @@ function backgroundDetails(t){
     .some(i=>v['tau_se_'+i]>=.5*v['tau_'+i]);
   const coarse=v.valid&&v.tau_1<=1.5*cfg.rebin*app.ws.dt;
   return `<h3>背景与末段实测</h3>
-    ${v.valid?`<div class="note">最后一个原生道：<b>${num(check.end_expected,5)}</b> = 水平背景 ${num(v.background,5)} + 剩余信号 ${num(check.end_signal,5)}。橙线是两者之和，绿线才是恒定背景。最后一组不足整组时，计数按实际宽度计算。</div>`:''}
+    ${hasModel(t)?`<div class="note">最后一个原生道 <b>${num(check.end_expected,5)}</b> = 水平背景 ${num(v.background,5)} + 剩余信号 ${num(check.end_signal,5)}。橙线是两者之和。最后一组不足整组时，计数按实际宽度计算。</div>`:''}
     <p class="hint">下表以原生时间道为单位，包含全部零计数。末段的模型值包含剩余信号，不能直接等同于暗计数。</p>
     <table class="analytic" id="bg-diagnostics"><thead><tr><th>区间 / bin</th><th>光子数</th><th>零道</th><th>实测/道</th><th>模型/道</th></tr></thead><tbody>${rows}</tbody></table>
     <p class="hint">拟合区共 ${check.zero_bins} 个零道；合并后 ${check.zero_groups} 个零计数组。空间共 ${check.pixels} 像素；
@@ -1337,20 +1733,50 @@ function orderDetails(t){
        <button class="button" id="trial-radius">${c.radius?'恢复单像素':'试算 5 × 5 邻域'}</button>
        </div><p class="hint">仅更新选点，整图不重算。邻域会合并空间信息，请勿当作独立单点。</p>`:''}`;
 }
+function reliabilityDetails(t){
+  const v=t.values;
+  const candidate=candidateOf(t);
+  const rows=[
+    ['数值收敛 / 可靠性',candidate?candidateSummary(t):(v.evaluation_only?'固定模型评估':v.converged?'已收敛':'未收敛')+' / '+(reliabilityNames[v.reliability]??'—')],
+    ['初值数 / 近优解数',int(v.start_count)+' / '+int(v.near_count)],
+    ['近优寿命分歧（对数）',num(v.start_spread,5)],
+    ['最大相对标准误',v.max_relative_se==null?'—':num(100*v.max_relative_se,4)+'%'],
+    ['慢 τ 与背景相关',t.settings.background==null?num(v.slow_bg_corr,5):'背景固定'],
+    ['信息矩阵最小特征值',num(v.info_min_eigen,5)],
+  ];
+  const segments=t.segments?.map(z=>`<tr><td>[${z.start}, ${z.stop})</td><td>${int(z.observed)}</td>
+    <td>${num(z.expected,6)}</td><td>${num(z.pearson_sum,4)}</td></tr>`).join('');
+  return `<h3>可靠性与分段偏差</h3>
+    ${v.warning_flags?`<div class="note warn">${htmlEscape(warnings(v.warning_flags))}。</div>`:''}
+    ${table(rows,true)}
+    ${segments?`<table class="analytic" id="trace-segments"><thead><tr><th>区间 / bin</th><th>实测</th><th>模型</th><th>标准化差</th></tr></thead>
+      <tbody>${segments}</tbody></table><p class="hint">将实际拟合组分段，标准化差 = Σ(y − μ) / √Σμ。用于检查持续偏高或偏低，不作独立显著性检验。</p>`:''}`;
+}
 click('details',()=>{
   const t=app.trace;if(!t)return;
   const v=t.values,cfg=t.settings;
+  const candidate=candidateOf(t);
   const rows=Array.from({length:cfg.components},(_,k)=>{
     const i=k+1;
     const fraction=cfg.components===1&&v.valid?1:v['fraction_'+i];
     const alpha=cfg.components===1&&v.valid?1:v['alpha_'+i];
-    return [i,num(v['tau_'+i],6),num(v['tau_se_'+i]),num(v['amp_'+i],5),num(alpha),num(fraction)];
+    const values=hasModel(t)?[num(v['tau_'+i],7),v.valid?num(v['tau_se_'+i]):'—',num(v['amp_'+i],7),
+      num(alpha),num(fraction),num(v['window_fraction_'+i])]:Array(6).fill('—');
+    return [i,...values,...(candidate?[componentIssue(candidate,i)||'—']:[])];
   });
+  const q=t.gate_check;
+  const maxima=a=>a?.length?a.join('，'):'未定位';
   const info=[
+    ['拟合引擎',engineName(cfg)],
     ['像素范围',`(${t.bounds[0]}, ${t.bounds[1]}) 至 (${t.bounds[2]}, ${t.bounds[3]})`],
     ['目标函数',cfg.loss==='measured_wls'?'实测加权 Σ(y−m)²/max(y,1)':'Poisson 计数似然'],
     ['起点策略',gateNames[cfg.gate_mode]],
-    ['局部峰 / 全图峰',`${t.gate_check.local_peak??'未定位'} / ${t.gate_check.global_peak??'未定位'} bin`],
+    ['独立寻峰区 / 组宽',`[${q.search_start}, ${q.search_stop}) / ×${cfg.peak_rebin??cfg.rebin}`],
+    ['原生最高道（全部并列）',maxima(q.raw_peaks)],
+    ['最高组首（全部并列）',maxima(q.group_peaks)],
+    ['邻道支持峰 / 全图参考峰',`${q.pulse_peak??'—'} / ${q.reference_peak??'—'} bin`],
+    ...(independentGate(cfg.gate_mode)?[['定位 / 偏移 / 实际 T₁',`${v.peak_bin??'—'} / ${cfg.peak_offset} / ${q.start??'—'} bin`]]:[]),
+    ['旧版局部峰 / 全段全图峰',`${q.local_peak??'未定位'} / ${q.global_peak??'未定位'} bin`],
     ['T₂ 前实测最高道（首个）',`${t.gate_check.measured_max??'—'} bin`],
     ['拟合窗口',t.gate_check.start==null?'无可用区间':`[${cfg.start}, ${cfg.stop}) bin，合并 ×${cfg.rebin}`],
     ['窗口内 / 全部光子',int(v.counts)+' / '+int(t.total)],
@@ -1365,36 +1791,32 @@ click('details',()=>{
     ]:[]),
   ];
   modal(t.source==='map'?'整图拟合像素 · 原结果':'单点与选区拟合',`<p><span class="pill ${v.valid?'ok':'warm'}">${v.status} · ${htmlEscape(t.reason)}</span>　${htmlEscape(t.backend.toUpperCase())}</p>
-    ${orderDetails(t)}
-    <table class="analytic"><thead><tr><th>分量</th><th>τ / ns</th><th>标准误</th><th>振幅</th><th>α</th><th>f</th></tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(n=>'<td>'+n+'</td>').join('')+'</tr>').join('')}</tbody></table>
+    <h3>${candidate?htmlEscape(candidateSummary(t)):v.evaluation_only?'固定模型评估':cfg.model_choice==='bic'?'实验性择阶 · '+orderName(v.used_components):'固定'+orderName(cfg.components)}</h3>
+    ${t.candidate?`<div id="detail-candidate" class="note warn">${htmlEscape(t.candidate.reasons.join('。'))}。${candidate?'仅供检查，不提供候选标准误。':'未显示候选参数。'}</div>`:''}
+    <table id="detail-components" class="analytic"><thead><tr><th>分量</th><th>τ / ns</th><th>标准误</th><th>振幅</th><th>α</th><th>f</th><th>窗内占比</th>${candidate?'<th>分量标记</th>':''}</tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(n=>'<td>'+htmlEscape(n)+'</td>').join('')+'</tr>').join('')}</tbody></table>
+    <p class="hint">α 按 T₁ 振幅，f 按 A × τ 加权。窗内占比按各拟合分量在有限时间窗内的预计计数计算，扣除背景。</p>
+    ${issDetails(t,htmlEscape)}
     ${table(info,true)}
     ${cfg.export_axis?'<div class="note warn">对照层向前外推到 ADC 零时刻，再按首末刻度做强度加权。它可能对微弱的短寿命极为敏感，不能代替门起点 τᵢ 或独立物理校正。</div>':''}
     ${cfg.loss==='measured_wls'?`<div class="note${t.background_check.low_groups?' warn':''}">实测加权拟合：共有 ${t.background_check.low_groups} 组少于 5 个光子。零计数保留，分母下限 1。稀疏计数建议用 Poisson 复核。</div>`:''}
     ${cfg.occupied_stop?'<div class="note">已试用跨通道的全零尾边作为当前拟合终点。该边界尚未通过 SET 证实。</div>':''}
     ${t.gate_check.before_peak?'<div class="note warn">当前起点早于可辨识的局部峰，可能拟合到上升沿。请改用逐点峰后或手动调整 T₁。</div>':''}
-    <p class="hint">逐点模式在 T₂ 前寻找有连续计数支持的脉冲，再选附近的原生峰道。孤立尖峰可能与主峰不同。T₁ 是首道，不是合并组中心。模型拟合所有入选组，不强迫经过最高点。</p>
+    <p class="hint">旧版逐点模式在 T₂ 前找有邻道支持的脉冲。独立寻峰按指定区间搜索，原生或分组最高点并列时取首个。孤立尖峰可能与主峰不同。T₁ 是拟合首道，模型不强制经过最高点。</p>
     ${cfg.components>1?'<div class="note">振幅以实际窗口首道为基准。即使各分量寿命不变，改变起点也会影响分量占比和加权寿命。跨像素比较时，请对照“实际拟合起点”图层，并用合适的共用门复核残差。</div>':''}
-    ${backgroundDetails(t)}
-    <p class="hint">${t.source==='map'?'恢复自已完成的整图；采用该图当时的邻域与设置，不重新拟合。':'使用当前设置重新拟合。'} 分量按寿命从短到长排列。α 为首道计数振幅占比，f 按 A × τ 的传统权重计算（非有限窗实测光子占比）。标准误为局部${cfg.loss==='measured_wls'?'加权曲率':' Fisher '}估计，不等同于置信区间；若接近或大于 τ，该分量约束较弱。</p>
-    <div class="note">采用指数尾拟合，不含仪器响应函数再卷积。有效状态表示通过数值筛查，不保证物理模型唯一，也不表示复现了厂商寿命。</div>
+    <p class="hint">${t.source==='map'?'恢复自已完成的整图，采用该图当时的邻域与设置。':'使用当前设置重新拟合。'} 手填初值时保留分量行号。仅对有效解中的自由参数估计局部标准误。</p>
+    <div class="note">采用指数尾拟合，不含仪器响应函数再卷积。引擎与停止原因请以此点记录为准。</div>
     <div class="d-action"><button id="detail-parameters" class="button">参数 CSV</button>
       <button id="detail-trace" class="button">曲线 CSV</button>
       <button id="detail-zip" class="button primary">曲线＋参数 ZIP</button></div>`,true);
-  if($('trial-choice')){
-    click('trial-choice',()=>{
-      dialog.close();$('model-choice').value=cfg.model_choice==='bic'?'strict':'bic';paramsChanged();
-    });
-    click('trial-radius',()=>{
-      dialog.close();$('radius').value=cfg.radius?'0':'2';paramsChanged();
-    });
-  }
   for(const [id,type] of [['detail-parameters','parameters'],['detail-trace','trace'],['detail-zip','trace_bundle']]){
     $(id).disabled=!!app.job;click(id,()=>download(type,0));
   }
 });
 
 function settings() {
-  modal('工作台设置',`<h3>实验性分析</h3>
+  modal('工作台设置',`<h3>本机拟合引擎</h3>
+    ${menu('iss-settings','sliders','ISS VistaVision Tail',app.ws.engines?.enabled?'本次会话已启用 · 管理或停用':'未启用 · 选择本机原厂组件目录')}
+    <h3>实验性分析</h3>
     <label class="toggle"><input id="experiment" type="checkbox" ${app.ws.experimental?'checked':''} ${app.ws.has_trace?'':'disabled'}>启用光子到达时间与相量图</label>
     <p class="hint" style="margin-top:10px">基于当前通道的原始计数，无需指数拟合。包括平均到达时间、标准差和采集窗一次谐波 G / S。未校正背景、IRF 或实际重复周期，不能直接解释为寿命。</p>
     <div class="separator"></div>
@@ -1402,6 +1824,7 @@ function settings() {
     ${table([['工作台','PL1 Process '+app.meta.version],['可用后端',app.meta.cuda?'CPU + CUDA':'CPU'],['GPU 自检',app.meta.cuda_note]])}
     <p class="hint">软件仅在本机的 127.0.0.1 运行。正常退出后，临时目录中的工作副本会清除。请先导出结果。</p>
     <div class="d-action"><button class="text-btn" id="quit">退出程序</button><div class="grow"></div><button class="button primary" id="apply-settings">应用设置</button></div>`);
+  click('iss-settings',engineDialog);
   click('apply-settings',async()=>{
     const enabled=$('experiment').checked;
     if(!app.ws.has_trace||enabled===app.ws.experimental)return dialog.close();
@@ -1429,29 +1852,39 @@ function cudaHelp(){
 }
 click('cuda-guide',()=>modal('计算后端与 CUDA',cudaHelp(),true));
 function help(){
-  modal('使用提示',`${cudaHelp()}
+  modal('使用提示',`
     <h3>01　打开与选点</h3>
     <p>打开一份原始文件，可同时选择同名 SET。左图是当前通道全时间窗内的光子总数。点击地图或用方向键换点；按住 Shift 拖动框选，曲线会汇总选区内所有像素。选区不会裁剪全图拟合。</p>
     <p>多帧文件先选采集帧，切换前请保存结果。拖入 TXT 可看分布或重拟合 Measured；原 Fitted、Residual、IRF 只作对照。标签横轴和实际采样宽度可能不同，先核对单位。</p>
-    <h3>02　从衰减尾段开始</h3>
-    <p>默认在所选单点、邻域或选区的原生曲线上寻峰，再跳过一个合并宽度；全图则分别为每个像素寻峰。选“逐点峰道”可从峰道开始；如需跨像素比较固定时间段，选“全图峰后”或手动区间。全图峰未必等于局部峰。逐点峰只搜索至 T₂ 之前；全图峰按完整有效采集区定位。输入 T₁ 或拖动曲线边界可转为手动。请避开上升沿、反射和相邻脉冲。T₁ 含起点，T₂ 不含终点，bin 从 0 起。Res 表示整段采样合并后的道数；合并只求和，不插值。零计数参与泊松拟合，在对数图单列于 0 行。高密度曲线按相同的连续时间组显示计数、模型和残差均值；点击“放大”逐道检查，不改变拟合窗口、Res 或 CSV。</p>
-    <p>要和导出表逐组对照，选「逐点峰后 · 按整组」或手动填组号。例如峰在第 53 道，合并宽度为 4，按整组从第 56 道起，默认则从 57 起。时间窗左含右不含。</p>
-    <p>在「选窗与对照」试算起点、尾段和背景。光子少，先试 Poisson + 联合 B；高计数核对可切实测加权（固定阶数）。「另算对照寿命」会外推到 ADC 零时刻，短分量的误差可能被放大，并不替代门起点的寿命。保存配方后，再读回、试算、应用至当前点，最后单独跑全图。</p>
-    <h3>03　先看残差，再看图</h3>
-    <p>绿线是水平背景，橙线是背景加剩余信号。不强推到 0 或 1。在实时曲线拖动绿线，松手按每像素每原生道的固定 B 重新试算；整图原结果只读。定量请用已标定值或独立无信号区。全零尾边建议只改拟合 T₂，先核对 SET，别把慢尾当暗窗。</p>
-    <p>多指数默认在同一窗口比较 1 到所选阶数，以通过筛查且 BIC 最小的模型为准。查看“实际指数阶数”和“最高阶原始状态”。分量图中浅黄表示采用了更低阶，格纹表示拟合未通过；悬停看原因。只要严格三阶可选“固定三指数”。点击曲线下数值栏看分量、相对标准误、末段对照与试算。邻域求和会降低空间分辨率。</p>
+    <h3>02　引擎与时间窗</h3>
+    <p>默认使用 Native、1 × 1 单像素、实测加权 WLS 和联合背景。选代表点后拖动蓝线或直接输入 ns。实际边界取最近的原始 ADC 道，T₁ 含、T₂ 不含。全图沿用同一时间窗。Native 支持短末组，切换 Res 后按实际组宽计数。Native 的 CPU 和 CUDA 在「参数范围与计算后端」中选择。</p>
+    <p>使用 ISS VistaVision Tail 时，点击「配置 ISS」，选择你有权使用且信任的本机原厂组件目录，确认后启用，再将拟合引擎切为 ISS。启用只在本次会话生效，安装路径不写入工作区。启用失败时不会自动改用 Native。</p>
+    <p>可选目录为与程序同级的 engines/ISS/。Windows x64 需要 .NET Framework 4.x。配置窗口列出必要文件，建议选择合法的完整安装，其他同版本依赖也可能需要。详见随包 docs/engines.md。</p>
+    <p>自动寿命范围为 0.1 个分组宽度至窗口时长的 20 倍。手动上下限优先，可切换旧版范围。初值与 Fix 默认收起。</p>
+    <p>ISS 仅支持 CPU、实测加权 WLS、手动共用窗和固定 1–3 指数。窗口两端均需对齐 ADC 完整组。点击「对齐完整组」查看向内调整的实际时间，确认后才会改变端点。支持联合或固定背景、手动初值和寿命范围。不能使用 Fix、暗窗、振幅界限、外推对照及自定义迭代次数。</p>
+    <p>在「实验性功能 → 双引擎对照」中可单独计算当前点或整图。点曲线按组中心时间叠加。ISS 原始振幅参考窗内首个最高组，工作台另列换算到窗首的每原生道振幅。整图差值和汇总只比较两边原始有效的共同像素，差值方向为 ISS 减 Native。对照不会替换工作台的结果。</p>
+    <p>主图从 ADC 零点固定分组，改变拟合区间不会重新分割实测点。深色短线为辅助均值，点保留各显示组原值。点击“放大”可检查原生道、改变显示组宽、切换每道计数或核对随 T₁ 移动的实际拟合组。残差始终按实际拟合组计算。仅切换视图不改变拟合或 CSV。</p>
+    <p>需要逐点跟峰时展开「寻峰与跟峰」。独立寻峰可选原生最高道、固定组最高、邻道支持峰或全图参考附近的最高道。高级跟峰模式下切换 Res 会锁定当前点时间窗，恢复全图共用。</p>
+    <h3>03　指定阶数、初值与固定值</h3>
+    <p>「显示背景线」在主图与放大图同步。关闭后隐藏绿色虚线、拖柄和短组背景标记，不改变坐标、计数、拟合或科研绘图设置。橙线仍包含背景。打开后可在即时曲线拖绿线固定 B，松手重新试算。整图回放只读。</p>
+    <p>主界面选择单、双、三指数后，全图严格使用所选阶数。展开结果表右侧的「初值与 Fix」或「手动初值」分别填写 τ 和振幅。留空时各像素自动估计。Native 可用 Fix 固定单项。收起后手填值继续生效，点「自动初值」清除。振幅以实际空间支持在 T₁ 的每原生道计数表示。Fraction 按 A × τ 计算，Alpha 按 A 计算。</p>
+    <p>「实验性功能」内可试用 Poisson BIC 选阶、IRF、联合动力学及扩展诊断。手填初值、固定值和振幅范围只适用于固定阶数，不能同时使用零时刻外推。</p>
     <h3>04　全图与导出</h3>
+    <p>状态 4 表示参数触界，状态 5 表示分量退化。若求解器保存了可回放的有限候选，曲线和参数表会保留原阶数。表中标出 τ 或 A 的上下限、窗内贡献过低和近重合的分量对。信息矩阵病态属于整体问题。数值收敛仍可能未通过筛查，异常候选不提供标准误。无解时只看实测，不能据此读取寿命。</p>
+    <p>「未收敛·末次迭代」只指状态 4 或 5 中参数有限、可安全重建的最后一次迭代。它属于异常候选，不能视为收敛的估计。全参数固定的模型单独标为评估。状态 6 及无法安全重建的结果不显示候选曲线或参数。</p>
+    <p>新拟合的参数图默认包含可回放的有限候选，按数值着色。「标出拟合不良点」在参数图上用所选颜色标记这些像素，只改显示。取消「包含有限候选」可将候选从参数图、直方图与数值导出中排除，不重新拟合或改变有效性。排除后仍可点击原位置回放。状态、有效性与标准误保持原值，无解像素保持缺失。</p>
     <p>点击拟合结果图的像素切换「整图」曲线。该曲线用已保存的参数重建，不会被当前设置覆盖；可同时导出参数表和逐道曲线。按 Ctrl + Enter 计算全图；点击右图标题切换寿命、背景、拟合质量或状态码图。方格纹代表无效值。两图独立设置色标，直方图在下方切换来源；数值表不因调色而裁剪。</p>
     <h3>05　数值 TIFF 和图件</h3>
     <p>静态 TIFF 可独立导入并分布统计，不含原始衰减。图件设置支持坐标、ROI 裁切、色标或单独色条、扫描尺寸校准和有/无标尺双份导出。高像素 SVG 仍可编辑文字与坐标，图像本体为无损嵌入；小图尽量使用原生矢量。</p>
-    <p>“实验性功能 → FLIM 相量图”可圈选并导出图版。先核对周期和校准状态；100 ns / 10 MHz 只是可编辑预设。快捷 G、S 使用记录跨度、t₀=0，独立于相量工作台。寿命 TIFF 的等效投影在理想半圆上，无法恢复真实混合衰减，请用原始文件分析。</p>
+    <p>点击「FLIM Phasor」或「关联图」进行圈选和回投。寿命 TIFF 仅可计算单指数等效相量。通过「科研绘图」设置图件与输出样式，「工作区」用于保存和恢复设置。</p>
+    ${cudaHelp()}
     <div class="note">快捷键：Ctrl + O 打开文件；Shift + 拖动框选；Esc 清除选区；滚轮缩放；点击缩放百分比复位。点击顶部文件名查看采集元数据与失败状态统计。</div>`,true);
 }
 click('help',help);click('help-menu',help);
 
 let referenceTarget='intensity';
 click('compare',()=>{
-  const choices=app.ws.metrics.filter(m=>!m.key.includes('__')&&!isCategory(m.key)&&!isStale(m.key));
+  const choices=app.ws.metrics.filter(m=>!m.key.includes('__')&&!isCategory(m.key)&&m.key!=='warning_flags'&&!isStale(m.key));
   const preferred=layerFor(app.active);
   modal('逐像素对照',`<label>选择本次计算图层<select id="ref-target"></select></label>
     <p class="hint" style="margin-top:11px">请选择同通道、同尺寸、同方向与同单位的单通道数值 TIFF。以未归一化原值计算「分析值 − 参考值」，只统计双方均有效的像素，不做配准、翻转或拟合调参。</p>
@@ -1496,24 +1929,58 @@ function quitDialog(){
     catch(e){error(e);}
   });
 }
-async function phasorDialog() {
+async function phasorDialog(kind='openPhasor') {
   try {
-    const {openPhasor}=await import('./phasor.js');
-    openPhasor({modal,post,workspace:app.ws,openRaw:openDialog});
+    const phase=await import('./phasor.js');
+    await phase[kind]({...workspaceContext(),workspace:app.ws,openRaw:openDialog});
   } catch(e){error(e);}
 }
-click('tiff-phasor',phasorDialog);
+click('tiff-phasor',()=>phasorDialog());
+click('flim-phasor',()=>phasorDialog());
+click('correlation',()=>phasorDialog('openCorrelation'));
 async function experimentMenu() {
   const tiff=!app.ws.has_trace;
   const note=tiff?(app.ws.phasor_block||'用源图的寿命（ns）换算理想等效坐标，可圈选回投，不能还原实测衰减。')
                  :'由 TDFlim 计算 G / S，圈选后在原图定位像素';
-  modal('实验性分析',`<p class="hint">时间域 FLIM 相量和 FFS 是两类分析。FFS 需要真实重复采样的光子序列，不能用每点一条微时间衰减来代替。</p>
+  modal('实验性分析',`<p class="hint">进入这些工具不会更改主工作台的阶数。选窗与对照需点击应用后才替换当前设置。</p>
+    ${menu('dual-open','compare','双引擎对照 · Native / ISS','同窗叠加曲线，比较原始与统一口径参数，整图差值仅用共同有效像素')}
+    ${menu('protocol-open','sliders','选窗、配方与 BIC 选阶'+(tiff?'':' · '+(app.cfg.loss==='measured_wls'?'实测加权 WLS':'Poisson')),'比较时间窗、背景和模型阶数，检查留出光子预测')}
+    ${menu('studio','curve','动力学与 IRF','再卷积、ROI 共享寿命与跨帧联合分析')}
+    ${menu('exp-diagnostics','chart','扩展诊断','候选解、参数相关、分段偏差和暗窗趋势')}
     ${menu('exp-phasor','chart',tiff?'寿命 TIFF · 单指数等效相量':'FLIM 相量图 · 圈选回投',htmlEscape(note))}
     ${menu('exp-ffs','curve','FFS · 荧光波动','FCS / FCCS / PCH / 扫描 FCS / RICS / N&B')}
     ${menu('exp-moments','grid','快速查看到达统计','在设置中启用未校准的全窗到达时间和相量层')}`);
   $('exp-moments').disabled=tiff;
   $('exp-phasor').disabled=tiff && (app.ws.tiff_kind!=='lifetime'||Boolean(app.ws.phasor_block));
-  click('exp-phasor',phasorDialog);
+  $('dual-open').disabled=tiff;
+  $('protocol-open').disabled=$('studio').disabled=tiff||app.cfg.engine==='iss';
+  if(!tiff&&app.cfg.engine==='iss'){
+    $('protocol-open').before(Object.assign(document.createElement('p'),{className:'hint',textContent:'选窗与 BIC、独立动力学研究使用 Native。需要时请主动切回 Native。'}));
+  }
+  $('exp-diagnostics').disabled=tiff||!app.trace;
+  click('dual-open',()=>{
+    if(!$('controls').checkValidity())return error(new Error('请补全拟合设置后再对照。'));
+    readControls(false);
+    compareEngines(workspaceContext());
+  });
+  click('protocol-open',protocolDialog);
+  click('studio',()=>openTool('openStudio'));
+  click('exp-diagnostics',()=>{
+    const t=app.trace;
+    if(!t)return;
+    modal('扩展诊断',orderDetails(t)+reliabilityDetails(t)+backgroundDetails(t),true);
+    if($('trial-choice')){
+      const c=t.settings;
+      $('trial-choice').disabled=!!c.tau_init?.length||c.amp_min!=null||c.amp_max!=null;
+      click('trial-choice',()=>{
+        dialog.close();$('model-choice').value=c.model_choice==='bic'?'strict':'bic';paramsChanged();
+      });
+      click('trial-radius',()=>{
+        dialog.close();$('radius').value=c.radius?'0':'2';paramsChanged();
+      });
+    }
+  });
+  click('exp-phasor',()=>phasorDialog());
   click('exp-ffs',async()=>{
     try{
       const {openFFS}=await import('./ffs.js');
@@ -1574,7 +2041,7 @@ function histogramSetup(){
     <p class="hint" style="margin-top:10px">横轴范围只统计范围内的有效像素；图外数值不修改。概率以范围内像素为分母；密度另外除以各柱宽。色标范围与直方图坐标范围相互独立。</p>
     <div class="d-action"><button id="hist-reset" class="text-btn">恢复默认</button><button id="hist-apply" class="button primary">应用直方图</button></div>`);
   $('hist-xmode').value=current.xmode||'display';$('hist-ymode').value=current.ymode||'count';
-  if(isCategory(m.key))$('hist-xmode').options[2].disabled=true;
+  if(isCategory(m.key)||m.key==='warning_flags')$('hist-xmode').options[2].disabled=true;
   $('hist-manual').checked=!!current.range;$('hist-ymax').value=current.ymax??'';
   $('hist-xmin').value=current.range?.[0]??h.min??0;$('hist-xmax').value=current.range?.[1]??h.max??1;
   const sync=()=>{$('hist-xmin').disabled=$('hist-xmax').disabled=!$('hist-manual').checked;};
@@ -1611,8 +2078,9 @@ function colorbarLabel(m){
   return m.title+(m.units?' ('+m.units+')':'');
 }
 function figureData(m,slot,format,opts={}) {
-  const view={...m.view,...opts.view};
-  const display=Object.fromEntries(app.maps.filter(Boolean).map(map=>[map.key,map.view]));
+  const markers={mark_bad:!!app.markPoor,bad_color:app.badColor||'#ff2d87'};
+  const view={...m.view,...opts.view,...markers};
+  const display=Object.fromEntries(app.maps.filter(Boolean).map(map=>[map.key,{...map.view,...markers}]));
   return {...pointData(),key:m.key,view,bins:app.histBins,histogram:histSpec(m.key),
           format,display,figure:opts.figure};
 }
@@ -1651,6 +2119,8 @@ function figureSetup(slot){
     <div class="d-action"><button class="text-btn" id="fig-apply">保留图件设置</button><button class="button" id="fig-svg">导出 SVG</button><button class="button primary" id="fig-png">导出 PNG</button></div>`,true);
   $('fig-title').value=opts.title??'';$('fig-label').value=opts.colorbar_title??colorbarLabel(m);
   const pal=Object.entries(app.meta.palettes).map(([key,v])=>[key,v.label]);
+  if(!app.meta.palettes[lastView.cmap])pal.unshift([lastView.cmap,'当前科研绘图色板']);
+  if(!app.meta.palettes[lastView.cmap])pal.unshift([lastView.cmap,'当前科研绘图色板']);
   options($('fig-cmap'),pal,lastView.cmap);$('fig-dpi').value=opts.dpi||300;
   $('fig-min').value=lastView.vmin;$('fig-max').value=lastView.vmax;
   if(isCategory(m.key))$('fig-min').disabled=$('fig-max').disabled=true;
@@ -1738,6 +2208,8 @@ function exportAvailability() {
   $('export-tip').textContent=outdated?'当前拟合参数已改变。请重算全图，或单独导出原图像素曲线。'
     :m.normalized?'当前图层数值表使用全图归一化值；直方图按自己的设置。完整包含原始量纲。'
     :'CSV 和 TIFF 保存原值；图件和直方图各自采用当前设置。';
+  if(app.ws.fit?.include_candidates)$('export-tip').textContent+=' 结果图包含未通过筛查的触界或退化候选。';
+  if(candidateOf(app.trace))$('export-tip').textContent+=' 当前曲线为异常候选。';
 }
 function exportDialog(){
   if(!app.maps[0]||app.job||!readControls())return;

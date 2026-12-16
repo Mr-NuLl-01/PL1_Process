@@ -21,12 +21,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-STATIC = ("index.html", "app.js", "plots.js", "style.css", "mark.svg",
+STATIC = ("engines.js", "engines.css", "workbench.js", "paper.js", "paper.css", "studio.js", "studio.css", "index.html", "app.js", "plots.js", "style.css", "mark.svg",
           "phasor.js", "phasor.css", "ffs.js", "protocol.js", "protocol.css", "textdata.js", "textdata.css")
-MODULES = ("__init__", "__main__", "analysis", "cli", "examples", "exports", "fit", "gating",
+MODULES = ("engines", "dual", "iss", "iss_result", "candidates", "parallel", "fixed", "paper", "kinetics", "studio", "stability", "__init__", "__main__", "analysis", "cli", "examples", "exports", "fit", "gating",
            "reader", "reference", "results", "server", "workspace", "tiff",
            "distribution", "figures", "phasor", "ffs", "acquisition", "projection", "protocol", "textdata")
-DOCS = ("user-guide", "development", "format", "fitting", "exports",
+DOCS = ("engines", "kinetics", "user-guide", "development", "format", "fitting", "exports",
         "figures", "Phasor", "ffs", "acquisition", "quickstart", "frames", "protocol", "TXT")
 DOC_IMAGES = ("synthetic-intensity.png", "synthetic-lifetime.png",
               "synthetic-lifetime-histogram.png", "workspace-fit.png", "synthetic-phasor-gates.png",
@@ -89,7 +89,18 @@ def _notices(folder):
     )
 
 
-def freeze(temp, folder):
+def compile_host(temp):
+    """Compile only PL1's own public-interface bridge; do not reference any vendor files."""
+    compiler = Path(os.environ["SystemRoot"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
+    host = temp/"IssHost.exe"
+    subprocess.run([str(compiler), "/nologo", "/noconfig", "/platform:x64", "/target:exe",
+                    "/optimize+", "/reference:System.dll", "/reference:System.Core.dll",
+                    "/reference:Microsoft.CSharp.dll", "/out:"+str(host),
+                    str(ROOT/"pl1"/"IssHost.cs")], cwd=compiler.parent, check=True)
+    return host
+
+
+def freeze(temp, folder, *, build_only=False):
     name = folder.name
     ico = temp / "mark.ico"
     icon(ico)
@@ -100,7 +111,8 @@ def freeze(temp, folder):
         "--log-level", "WARN",
     ]
     if os.name == "nt":
-        command.extend(["--icon", str(ico), "--hide-console", "minimize-early"])
+        command.extend(["--icon", str(ico), "--hide-console", "minimize-early",
+                        "--add-data", f"{compile_host(temp)}{os.pathsep}pl1"])
     for package in ("cupy", "cupyx", "matplotlib", "pandas", "scipy", "tkinter", "IPython",
                     "notebook", "PySide6", "PyQt5", "PyQt6", "torch", "pytest", "playwright"):
         command.extend(["--exclude-module", package])
@@ -109,6 +121,12 @@ def freeze(temp, folder):
     command.append(str(ROOT / "pl1" / "__main__.py"))
     subprocess.run(command, cwd=temp, check=True)
     binary = folder / (name + (".exe" if os.name == "nt" else ""))
+    if not build_only:
+        smoke_bundle(binary, temp)
+    _notices(folder)
+
+
+def smoke_bundle(binary, temp):
     for parts in (["--help"], ["doctor"], ["examples", "-o", str(temp / "generated")],
                   ["inspect", str(temp / "generated" / "Helix_mono.iss-tdflim")],
                   ["run", str(temp / "generated" / "Helix_mono.iss-tdflim"),
@@ -117,10 +135,9 @@ def freeze(temp, folder):
                    "--title", "PL1 release smoke", "-o", str(temp / "export.svg")]):
         subprocess.run([str(binary), *parts], cwd=temp, check=True,
                        stdout=subprocess.DEVNULL, timeout=90)
-    _notices(folder)
 
 
-def embed(archives, folder):
+def embed(archives, folder, *, build_only=False):
     runtime = folder / "runtime"
     modules = runtime / "packages"
     app = folder / "app" / "pl1"
@@ -129,6 +146,8 @@ def embed(archives, folder):
         shutil.copyfile(ROOT / "pl1" / f"{stem}.py", app / f"{stem}.py")
     for asset in STATIC:
         shutil.copyfile(ROOT / "pl1" / "static" / asset, app / "static" / asset)
+
+    shutil.copyfile(ROOT/"pl1"/"IssHost.cs", app/"IssHost.cs")
 
     for name, expected in ARCHIVES.items():
         archive = archives / name
@@ -155,7 +174,7 @@ def embed(archives, folder):
         'if not "%PL1_EXIT%"=="0" pause\n'
         'exit /b %PL1_EXIT%\n', encoding="ascii", newline="\r\n"
     )
-    if os.name == "nt":
+    if os.name == "nt" and not build_only:
         subprocess.run([str(runtime / "python.exe"), "-B", "-m", "pl1", "doctor"], check=True)
 
 
@@ -189,15 +208,26 @@ def add_instructions(folder, executable):
     for filename in ("README.md", *DOC_IMAGES):
         shutil.copyfile(ROOT / "docs" / "assets" / filename, folder / "docs" / "assets" / filename)
     make_examples(folder / "examples")
+    drop = folder/"engines"/"ISS"
+    drop.mkdir(parents=True)
+    (drop/"README.txt").write_text(
+        "ISS 组件可选。推荐从设置选择本人已获授权的 VistaVision 完整安装目录。\n"
+        "也可以在许可允许的范围内，将所需组件及同版依赖放在本目录。\n"
+        "此包不含任何原厂文件。只对可信文件启用，切勿再分发本地添加的组件。详见 docs/engines.md。\n",
+        encoding="utf-8-sig")
     (folder / "START_HERE.txt").write_text(
         f"PL1 Process {__version__}  |  Windows x64  |  CPU\n\n"
         f"1. 将整个 ZIP 解压到本地普通目录，双击 {executable}。不要只拖出单个程序。\n"
         "2. 等待本机工作台打开。没有自动打开时，将终端中的 127.0.0.1 地址完整复制到 Edge。\n"
         "3. 初始画面为合成示例。可打开原始 TDFlim（另选 SET）、单页数值 TIFF 或设备 TXT。\n"
         "4. 拟合后点击右图可恢复同一像素的原曲线与参数。图件按钮可预览、校准和导出。\n"
-        "5. 结束时点文件 → 退出。使用说明：双击 docs/manual.html（离线）或阅读 docs/user-guide.md。\n\n"
-        "绿色 B 线可在即时曲线拖动。三指数默认同窗择优；只测三阶请选固定三指数。\n"
-        "相量图初次的 100 ns 只供预览，请核实激发周期。\n"
+        "5. 使用科研绘图输出多点 TRPL 或地图。工作区可保存参数与来源。退出请点文件 → 退出。\n\n"
+        "默认以 ns 设置共用窗，实测加权 WLS。手选阶数固定。Native 高级设置可分别固定 Tau 和振幅。\n"
+        "桌面拟合默认按数值显示可回放候选。点“标出拟合不良点”统一着色，不改统计。\n"
+        "默认 Native。使用可选 ISS 时，先从设置选择可信且获授权的完整安装目录并启用。\n"
+        "可选组件也可放在同级 engines/ISS，详见 docs/engines.md。双引擎对照在实验性功能。\n"
+        "显示背景线只控制主图和放大图中的虚线与拖柄。科研绘图的背景单独设置。\n"
+        "快速上手见 docs/quickstart.md，离线手册见 docs/manual.html。相量图须核实激发周期。\n"
         "帮助中可直接下载 GitHub 主分支源码；复现旧版请用相应版本的源码。\n\n"
         "程序无需安装 Python 或联网。使用 CUDA 请按说明启动源码版，不要修改便携运行时。\n"
         "CUDA 加速的是当前单张图、所选通道的逐像素拟合，不是多文件处理。\n"
@@ -205,7 +235,7 @@ def add_instructions(folder, executable):
         "先运行 start_windows.cmd 并退出工作台；再运行 install_cuda12.cmd，按 Y 安装。\n"
         "自检通过后再次点 start_windows.cmd，计算后端 → CUDA · GPU → 拟合全图。\n"
         "底栏应显示‘全图 CUDA’；自动模式可能回退 CPU，请看实际后端。\n"
-        "拟合是原始计数的指数尾段估计，不是原厂软件的反卷积重建。\n"
+        "整图使用尾拟合。独立校准再卷积和共享参数请看 docs/kinetics.md。\n"
         "示例全由程序合成，不是测量结果。核对校验可使用 SHA256SUMS.txt。\n"
         "If no app view opens, paste the full temporary address into Microsoft Edge.\n",
         encoding="utf-8-sig", newline="\r\n",
@@ -233,9 +263,9 @@ def build(args):
         temp = Path(tmp)
         folder = temp / "release" / label
         if args.embedded_dir:
-            embed(args.embedded_dir.resolve(), folder)
+            embed(args.embedded_dir.resolve(), folder, build_only=args.build_only)
         else:
-            freeze(temp, folder)
+            freeze(temp, folder, build_only=args.build_only)
         add_instructions(folder, executable)
         partial = temp / "pending.zip"
         with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
@@ -255,6 +285,8 @@ def build(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--build-only", action="store_true",
+                        help="Assemble the package without launching any bundled program.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--embedded-dir", type=Path, help="Directory with three official x64 archives")
     group.add_argument("--smoke-native", action="store_true", help="On non-Windows, smoke-test the local build only")

@@ -7,6 +7,9 @@
 #protocol-panel .pt-tools{justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--hair);font-size:12px;color:var(--second)}
 #protocol-panel .pt-tools button,#protocol-panel .pt-save button{color:var(--accent);font-size:12px}
 #protocol-panel .pt-tools button+button{margin-left:15px}
+#protocol-panel .pt-tools{flex-wrap:wrap}
+#protocol-panel .pt-tools button:first-child{font-weight:600}
+#p-search{margin-bottom:6px}
 #protocol-panel .pt-columns{display:grid;grid-template-columns:284px 1fr;gap:21px;padding:16px 0}
 #p-form{padding-right:19px;border-right:1px solid var(--edge);--field-h:32px}
 #p-form .row,#p-form>label{margin-bottom:10px}

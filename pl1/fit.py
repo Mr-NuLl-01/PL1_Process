@@ -9,19 +9,20 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import isfinite
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Callable
 
 import numpy as np
 
-from . import projection
+from . import candidates as rejected, fixed as constraints, projection, stability
+from .candidates import candidate_point, empty_candidates
 
 STATUS = {
     0: "有效",
     1: "窗口内光子数不足",
     2: "存在非有限或负计数",
     3: "窗口中未检测到显著衰减",
-    4: "寿命达到拟合边界",
+    4: "寿命或振幅达到拟合边界",
     5: "分量不可分辨",
     6: "达到迭代上限，未收敛",
     7: "数值求解失败",
@@ -29,6 +30,16 @@ STATUS = {
     9: "未定位可靠峰或峰后区间太短",
     10: "自动拟合区与参考暗窗重叠",
     11: "该阶时间组不足，请提高 Res 或扩大窗口",
+}
+
+# Advisory only. None of these flags changes status, validity, BIC or the fit.
+WARNING_FLAGS = {
+    1: "寿命局部相对标准误 ≥ 50%",
+    2: "慢寿命与背景的局部相关系数绝对值 ≥ 0.95",
+    4: "近优初值解与所选解的寿命比相差至少 1.25 倍",
+    8: "前两名 BIC 相差不到 2",
+    16: "最慢寿命超过拟合窗口长度",
+    32: "同窗选阶仅一个候选通过数值筛查",
 }
 
 
@@ -40,6 +51,18 @@ def categories(key):
         return {0: "invalid", 1: "mono", 2: "double", 3: "triple"}
     if key == "valid":
         return {0: "invalid", 1: "valid"}
+    if key == "candidate_mask":
+        return {0: "无可回放候选", 1: "可回放异常候选"}
+    if key == "candidate_included":
+        return {0: "未纳入", 1: "已纳入异常候选"}
+    if key == "last_iteration_mask":
+        return {0: "非末次迭代候选", 1: "未收敛·末次迭代"}
+    if key == "converged":
+        return {0: "未收敛或未求解", 1: "数值收敛"}
+    if key == "evaluation_only":
+        return {0: "拟合或未求解", 1: "全固定模型评估"}
+    if key == "reliability":
+        return {0: "无有效解", 1: "有诊断警告", 2: "未触发诊断警告"}
     return None
 
 
@@ -70,6 +93,35 @@ class FitConfig:
     loss: str = "poisson"
     # Optional, derived export-axis comparison. Keep native statistics intact.
     export_axis: bool = False
+    # Parameter rows keep their identity for explicit starts and constraints.
+    # Amplitudes are counts per native bin on the supplied spatial support.
+    tau_init: tuple[float | None, ...] = ()
+    amp_init: tuple[float | None, ...] = ()
+    tau_fix: tuple[bool, ...] = ()
+    amp_fix: tuple[bool, ...] = ()
+    amp_min: float | None = None
+    amp_max: float | None = None
+    bounds_policy: str = "wide"
+
+    @property
+    def minimum_tau(self):
+        return self.tau_min_ns if self.tau_min_ns is not None else (
+            self.dt_ns * self.rebin * (.1 if self.bounds_policy == "wide" else .2))
+
+    def maximum_tau(self, width):
+        return self.tau_max_ns if self.tau_max_ns is not None else (
+            self.dt_ns * width * (20 if self.bounds_policy == "wide" else 10))
+
+    @property
+    def manual_parameters(self) -> bool:
+        return (self.amp_min is not None or self.amp_max is not None
+                or any(v is not None for v in self.tau_init)
+                or any(v is not None for v in self.amp_init)
+                or any(self.tau_fix) or any(self.amp_fix))
+
+    @property
+    def free_parameters(self) -> int:
+        return 2*self.components + int(self.background is None) - sum(self.tau_fix) - sum(self.amp_fix)
 
     @property
     def background_mode(self) -> str:
@@ -89,8 +141,12 @@ class FitConfig:
         window. Mark those candidates explicitly instead of hiding an
         estimable lower-order solution, or widening the window.
         """
-        order = 1 if self.model_choice == "bic" else self.components
-        return 2*order + int(self.background is None) + 1
+        return 3 + int(self.background is None) if self.model_choice == "bic" else self.free_parameters + 1
+
+
+def validate_parameters(cfg: FitConfig):
+    """Validate starts, fixed rows and limits independently of data selection."""
+    constraints.validate(cfg)
 
 
 def validate_loss(loss, choice):
@@ -141,6 +197,7 @@ class MapResult:
     maps: dict[str, np.ndarray]
     backend: str
     note: str
+    candidates: dict[str, np.ndarray] | None = None
 
 
 @dataclass
@@ -177,7 +234,12 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
     if not 0 <= cfg.start < stop <= n_bins:
         raise ValueError(f"拟合窗口应符合 0 ≤ 起点 < 终点 ≤ {n_bins}（不含终点）")
     n = stop - cfg.start
-    if cfg.components not in (1, 2, 3) or not 1 <= cfg.rebin <= n or cfg.max_iter < 1:
+    validate_parameters(cfg)
+    # A late gate with all parameters held may contain a single partial
+    # group. Return it for replay and the ordinary decay screen. It cannot
+    # show a significant shift, so no optimization is attempted there.
+    single_fixed = cfg.free_parameters == 0 and n <= cfg.rebin
+    if cfg.rebin < 1 or (cfg.rebin > n and not single_fixed) or cfg.max_iter < 1:
         raise ValueError("指数个数须为 1–3，时间合并宽度和最大迭代数须为正整数且合并宽度不可超过窗口")
     if cfg.backend not in ("cpu", "cuda", "auto"):
         raise ValueError("请选择 cpu、cuda 或 auto")
@@ -190,14 +252,21 @@ def _grid(cfg: FitConfig, n_bins: int) -> _Grid:
         if cfg.model_choice != "strict":
             raise ValueError("导出轴对照请用固定阶数。")
         projection.validate_axis(cfg.start, stop, cfg.rebin, n_bins)
-    if not isfinite(cfg.dt_ns) or cfg.dt_ns <= 0:
+    if (not isinstance(cfg.dt_ns, Real) or isinstance(cfg.dt_ns, bool)
+            or not isfinite(cfg.dt_ns) or cfg.dt_ns <= 0):
         raise ValueError("原始时间分辨率必须为正数（ns/道）")
     if not isfinite(cfg.min_counts) or cfg.min_counts < 0:
         raise ValueError("光子阈值须为非负有限数")
     validate_background(cfg, n_bins)
-    lo = cfg.dt_ns * cfg.rebin * .2 if cfg.tau_min_ns is None else cfg.tau_min_ns
-    hi = cfg.dt_ns * n * 10 if cfg.tau_max_ns is None else cfg.tau_max_ns
-    if not (0 < lo < hi and isfinite(hi) and isfinite(cfg.dt_ns * n / lo)):
+    if cfg.bounds_policy not in ("legacy","wide"):
+        raise ValueError("寿命范围策略无效")
+    lo, hi = cfg.minimum_tau, cfg.maximum_tau(n)
+    # The derived upper limit can even fall below the default lower
+    # limit for this rejected single group. Preserve both native limits.
+    empty_range = single_fixed and cfg.tau_max_ns is None
+    if (any(not isinstance(t, Real) or isinstance(t, bool) for t in (lo, hi))
+            or not (lo > 0 and hi > 0 and isfinite(hi) and isfinite(cfg.dt_ns * n / lo))
+            or cfg.dt_ns / hi == 0 or (not empty_range and np.log(float(lo)) >= np.log(float(hi)))):
         raise ValueError("寿命范围应满足 0 < 最小值 < 最大值，单位 ns")
     p = 2 * cfg.components + int(cfg.background is None)
     left = np.arange(0, n, cfg.rebin, dtype=np.int64)
@@ -423,11 +492,23 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False, polish=F
     high = xp.full(dim, np.log(1.e30))
     low[k:2*k] = np.log(grid.lo)
     high[k:2*k] = np.log(grid.hi)
+    held = None
+    signal_fixed = False
+    if cfg.manual_parameters:
+        mask = constraints.signals(cfg)
+        signal_fixed = bool(mask.all())
+        held = xp.asarray(np.pad(mask, (0, dim-2*k)))
+        amin, amax = constraints.amplitude_bounds(cfg)
+        low[:k], high[:k] = np.log(float(amin)), np.log(float(amax))
     theta = xp.clip(xp.asarray(seed[:, :dim]), low, high)
     total = y.sum(1)
     sat = (y * xp.log(xp.maximum(y, 1.e-150))).sum(1) - total
     diag = xp.eye(dim)[None, :, :]
     done = xp.zeros(len(y), dtype=bool)
+    if signal_fixed:
+        # No nonlinear search. A free background is solved conditionally
+        # below. With fixed B this is an evaluation, not convergence.
+        done[:] = True
     damping = xp.full(len(y), 1.e-6 if polish else .01)
     for iteration in range(cfg.max_iter):
         if iteration % 4 == 0:
@@ -455,6 +536,8 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False, polish=F
         h = info / (scale[:, :, None] * scale[:, None, :])
         g = score / scale
         fixed = ((th <= low + 1.e-10) & (g < 0)) | ((th >= high - 1.e-10) & (g > 0))
+        if held is not None:
+            fixed |= held
         g = xp.where(fixed, 0., g)
         h = xp.where(fixed[:, :, None] | fixed[:, None, :], diag, h)
         if use_newton:
@@ -512,7 +595,10 @@ def _solve_batch(xp, y, seed, grid, cfg, cancel, *, linear_floor=False, polish=F
         # A large move to the conditional optimum must not disguise an
         # unconverged signal fit. Check signal directions after refinement.
         sig_scale = xp.sqrt(xp.maximum(xp.diagonal(info, axis1=1, axis2=2)[:, :2*k], 1.e-16))
-        done &= xp.max(xp.abs(final_score[:, :2*k]) / sig_scale, axis=1) < 2.e-4
+        score_check = xp.abs(final_score[:, :2*k]) / sig_scale
+        if held is not None:
+            score_check = xp.where(held[:2*k], 0., score_check)
+        done &= xp.max(score_check, axis=1) < 2.e-4
     dev = 2 * xp.maximum(0., sat + (mu - y * xp.log(mu)).sum(1))
     objective = (((y - mu)**2 / xp.maximum(y, 1.)).sum(1) if wls else dev)
     fields = [theta, objective[:, None], done[:, None], info.reshape(len(y), -1)]
@@ -572,15 +658,75 @@ def _choose(first, second, p):
     d1, d2 = first[:, p], second[:, p]
     tied = np.abs(d2 - d1) < 1.e-7
     better = np.where(tied, second[:, p + 1] > first[:, p + 1], d2 < d1)
-    return np.where((better | ~np.isfinite(d1))[:, None], second, first)
+    select = np.isfinite(second).all(1) & (better | ~np.isfinite(first).all(1))
+    return np.where(select[:, None], second, first)
 
 
-def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
+def _manual_batch(xp, y, grid, cfg, cancel, reference, diagnostics):
+    """Run only starts that honor the user's parameter rows and constraints."""
+    k, p = cfg.components, grid.p
     target = xp.asarray(y if reference is None else np.column_stack((y, reference)))
+    starts = stability.Starts(k, p, ordered=True)
+    best = None
+    # Every trial begins at all supplied values. Use independent estimates
+    # of missing lifetimes, without an unconstrained replacement search.
+    complete_tau = cfg.tau_init and all(t is not None for t in cfg.tau_init)
+    families = _SEEDS[k][:1] if complete_tau else _SEEDS[k]
+    for family, (scales, fractions) in enumerate(families):
+        _check(cancel)
+        seed = _seed(y, grid, cfg, scales, fractions, reference)
+        seed = constraints.prepare_seed(seed, y, grid, cfg, reference)
+        for variant in constraints.assignments(seed, cfg) if family == 0 else (seed,):
+            candidate = _solve_batch(xp, target, variant, grid, cfg, cancel)
+            starts.add(slice(None), candidate)
+            best = candidate if best is None else _choose(best, candidate, p)
+    if k > 1 and not complete_tau:
+        _check(cancel)
+        seed = _duration_seed(y, grid, cfg, reference)
+        seed = constraints.prepare_seed(seed, y, grid, cfg, reference)
+        other = _solve_batch(xp, target, seed, grid, cfg, cancel, linear_floor=True)
+        starts.add(slice(None), other)
+        best = _choose(best, other, p)
+    unfinished = (best[:, p+1] == 0) & np.isfinite(best).all(axis=1)
+    if cfg.max_iter >= 12 and unfinished.any():
+        _check(cancel)
+        refined = _solve_batch(xp, target[xp.asarray(unfinished)], best[unfinished, :p],
+                               grid, cfg, cancel, linear_floor=True, polish=True)
+        best[unfinished] = _choose(best[unfinished], refined, p)
+    if diagnostics is not None and cfg.free_parameters:
+        diagnostics.update(starts.summarize(best, unfinished & (best[:, p+1] == 1)))
+    return best
+
+
+def _fit_batch(xp, y, grid, cfg, cancel, reference=None, *, diagnostics=None):
+    if cfg.manual_parameters:
+        return _manual_batch(xp, y, grid, cfg, cancel, reference, diagnostics)
+    target = xp.asarray(y if reference is None else np.column_stack((y, reference)))
+    starts = stability.Starts(cfg.components, grid.p)
+    unfinished = np.zeros(len(y), dtype=bool)
+
+    def try_pencil(mask):
+        # Moment seeds can pile up at the same user bound. An additional
+        # family derived from the observed blocks helps with weak mixtures
+        # and slow tails. Still evaluate the entire original objective.
+        if cfg.max_iter < 12 or not mask.any():
+            return
+        _check(cancel)
+        extra = stability.pencil_seed(y[mask], grid, cfg,
+                                      None if reference is None else reference[mask])
+        if extra is not None:
+            subset, seed = extra
+            which = np.flatnonzero(mask)[subset]
+            other = _solve_batch(xp, target[xp.asarray(which)], seed, grid, cfg,
+                                 cancel, linear_floor=True)
+            starts.add(which, other)
+            best[which] = _choose(best[which], other, grid.p)
+
     best = None
     for scales, fractions in _SEEDS[cfg.components]:
         seed = _seed(y, grid, cfg, scales, fractions, reference)
         candidate = _solve_batch(xp, target, seed, grid, cfg, cancel)
+        starts.add(slice(None), candidate)
         best = candidate if best is None else _choose(best, candidate, grid.p)
     if cfg.components == 1:
         # A few extra late photons can drive the background-corrected
@@ -590,11 +736,14 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
         tau, initial = np.exp(best[:, 1]), np.exp(seed[:, 1])
         narrow = cfg.dt_ns * cfg.rebin * 1.5
         total = y.sum(1)
-        retry = ((initial <= narrow) | (tau <= narrow) | (tau >= grid.hi * .99999)
+        retry = ((initial <= narrow) | (tau <= max(narrow, grid.lo * 1.00001))
+                 | (tau >= grid.hi * .99999)
                  | (total < grid.n * .4) | (best[:, grid.p + 1] == 0))
         if np.any(retry):
             _check(cancel)
-            scale = np.clip(cfg.dt_ns * grid.n / 25., grid.lo, grid.hi)
+            scale = cfg.dt_ns * grid.n / 25.
+            if not grid.lo < scale < grid.hi:
+                scale = np.exp(.5 * (np.log(grid.lo) + np.log(grid.hi)))
             q = cfg.dt_ns / scale
             area = np.expm1(-grid.n * q) / np.expm1(-q)
             photons = total[retry]
@@ -605,14 +754,20 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
                 fields.append(bg)
             alternative = np.log(np.column_stack(fields))
             other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg, cancel)
+            starts.add(retry, other)
             best[retry] = _choose(best[retry], other, grid.p)
+            try_pencil(best[:, grid.p+1] == 0)
     else:
         k = cfg.components
         tau = np.sort(np.exp(best[:, k:2*k]), axis=1)
+        disagree = starts.disagree(best)
+        q = cfg.dt_ns / np.exp(best[:, k:2*k])
+        area = np.exp(best[:, :k]) * np.expm1(-grid.n*q) / np.expm1(-q)
         # A second family of starts only for suspect minima; do not charge
         # every pixel the full retry cost. Never discard a better solution
         # just because a competing seed happens to have converged.
         retry = ((best[:, grid.p+1] == 0) |
+                 disagree | (area.min(axis=1) < .0001 * area.sum(axis=1)) |
                  (tau[:, 0] <= grid.lo * 1.00001) |
                  (tau[:, -1] >= grid.hi * .99999) |
                  (np.diff(tau, axis=1) <= .05 * tau[:, :-1]).any(1) |
@@ -623,7 +778,28 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
                                          None if reference is None else reference[retry])
             other = _solve_batch(xp, target[xp.asarray(retry)], alternative, grid, cfg,
                                  cancel, linear_floor=True)
+            starts.add(retry, other)
             best[retry] = _choose(best[retry], other, grid.p)
+            try_pencil(retry)
+        if cfg.loss == "measured_wls" and cfg.max_iter >= 12:
+            # Two converged moment starts can agree on a local minimum.
+            # Also test a joint move for double exponentials: either
+            # lifetime alone may be trapped by the other. Only the fully
+            # optimized result may compete under the usual objective.
+            for pair in ([False, True] if k == 2 else [False]):
+                _check(cancel)
+                eligible = np.flatnonzero(np.isfinite(best).all(1) & (best[:, grid.p] > 1.e-7))
+                if not eligible.size:
+                    break
+                swap = stability.wls_swap(y[eligible], grid, cfg,
+                                          None if reference is None else reference[eligible],
+                                          best[eligible], pair=pair)
+                if swap is not None:
+                    subset, seed = swap
+                    which = eligible[subset]
+                    extra = _solve_batch(xp, target[xp.asarray(which)], seed, grid, cfg, cancel)
+                    starts.add(which, extra)
+                    best[which] = _choose(best[which], extra, grid.p)
         # Polish only the still-unconverged rows. Keep every previously
         # accepted fit unchanged. This restart uses the current best signal,
         # an additive intercept at the nonnegative boundary and the true
@@ -648,6 +824,9 @@ def _fit_batch(xp, y, grid, cfg, cancel, reference=None):
                     ok = (face[:, grid.p+1] == 1) & np.isfinite(face).all(1)
                     ok &= face[:, grid.p] <= best[retry, grid.p]
                     best[retry[ok]] = face[ok]
+    if diagnostics is not None:
+        polished = unfinished & (best[:, grid.p+1] == 1)
+        diagnostics.update(starts.summarize(best, polished))
     return best
 
 
@@ -686,18 +865,28 @@ def available_backends() -> tuple[str, ...]:
     return ("cpu", "cuda") if cuda_status()[0] else ("cpu",)
 
 
-def _empty(size: int, k: int, choice: str = "strict", loss: str = "poisson", export_axis: bool = False):
+def _empty(size: int, k: int, choice: str = "strict", loss: str = "poisson", export_axis: bool = False,
+           *, manual: bool = False):
     fields = ["tau_amp", "tau_int", "background", "quality", "counts",
+              "info_min_eigen", "max_relative_se", "slow_bg_corr", "start_spread",
               "wls_reduced" if loss == "measured_wls" else "bic"]
     if export_axis:
         fields.extend(["tau_export_int", "origin_decades", "tau_export_se"])
-    fields += [f"{key}_{i+1}" for i in range(k) for key in ("amp", "tau", "tau_se")]
+    if manual:
+        fields += ["free_parameters", "dof", "background_se"]
+        fields += [f"amp_se_{i+1}" for i in range(k)]
+    fields += [f"{key}_{i+1}" for i in range(k)
+               for key in ("amp", "tau", "tau_se", "window_fraction")]
     out = {key: np.full(size, np.nan) for key in fields}
     out["status"] = np.full(size, 7, dtype=np.int16)
     out["valid"] = np.zeros(size, dtype=bool)
+    out["converged"] = np.zeros(size, dtype=bool)
+    if manual:
+        out["evaluation_only"] = np.zeros(size, dtype=bool)
+    for key in ("warning_flags", "reliability", "start_count", "near_count"):
+        out[key] = np.zeros(size, dtype=np.int16)
     if k > 1:
         out["used_components"] = np.zeros(size, dtype=np.int16)
-        out["max_relative_se"] = np.full(size, np.nan)
         if choice == "bic":
             out["bic_gap"] = np.full(size, np.nan)
             for order in range(1, k + 1):
@@ -707,7 +896,7 @@ def _empty(size: int, k: int, choice: str = "strict", loss: str = "poisson", exp
     return out
 
 
-def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
+def _record(out, indices, result, grid: _Grid, cfg: FitConfig, *, candidates=None):
     """Classify identifiability and compute weighted summaries on the host."""
     k, p = cfg.components, grid.p
     pars = np.exp(result[:, :p])
@@ -716,11 +905,21 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
     info = result[:, p+2:p+2+p*p].reshape(-1, p, p)
     finite = np.isfinite(result).all(1)
     info[~finite] = np.eye(p)
+    manual = cfg.manual_parameters
+    free = cfg.free_parameters if manual else p
+    observations = len(grid.left) + int(cfg.background_width > 0)
+    if manual:
+        locked = constraints.restrict_information(cfg, info, pars)
+        out["free_parameters"][indices] = free
+        out["dof"][indices] = observations - free
+        out["evaluation_only"][indices] = free == 0
     scale = np.sqrt(np.maximum(np.diagonal(info, axis1=1, axis2=2), 1.e-30))
     norm = info / (scale[:, :, None] * scale[:, None, :])
     eigen, vec = np.linalg.eigh(norm)
     invdiag = np.sum(vec**2 / np.maximum(eigen[:, None, :], 1.e-14), axis=-1)
     se_log = np.sqrt(invdiag) / scale
+    if manual:
+        se_log[:, locked] = np.nan
     a, tau = pars[:, :k], pars[:, k:2*k]
     if cfg.background is None:
         bg = np.where(pars[:, -1] <= 1.00001e-12, 0., pars[:, -1])
@@ -728,20 +927,49 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
         bg = np.full(len(result), cfg.background)
     err = tau * se_log[:, k:2*k]
     order = np.argsort(tau, axis=1)
-    a, tau, err = [np.take_along_axis(z, order, axis=1) for z in (a, tau, err)]
+    sorted_tau = np.take_along_axis(tau, order, axis=1)
+    if not manual:
+        a, err = [np.take_along_axis(z, order, axis=1) for z in (a, err)]
+        tau = sorted_tau
     q = cfg.dt_ns / tau
     area = a * np.expm1(-grid.n * q) / np.expm1(-q)
     collapse = np.any(area < .0001 * area.sum(1)[:, None], axis=1)
-    collapse |= (np.diff(tau, axis=1) < .03 * tau[:, :-1]).any(1)
+    collapse |= (np.diff(sorted_tau, axis=1) < .03 * sorted_tau[:, :-1]).any(1)
     collapse |= eigen[:, 0] < 1.e-11
     bound = np.any((tau <= grid.lo * 1.00001) | (tau >= grid.hi * .99999), axis=1)
+    if manual:
+        alo, ahi = constraints.amplitude_bounds(cfg)
+        bound |= ((a <= alo*1.00001) | (a >= ahi*.99999)).any(axis=1)
     status = np.select(
         [~finite, bound, collapse, ~done], [7, 4, 5, 6], default=0
     )
     out["status"][indices] = status
+    out["converged"][indices] = done & finite & (free > 0)
+    out["info_min_eigen"][indices] = np.where(finite & (free > 0), eigen[:, 0], np.nan)
+    if candidates is not None:
+        rejected.capture(candidates, indices, cfg, grid, status, done, a, tau, area, bg, dev,
+                         result[:, p], observations-free, eigen[:, 0])
     keep = status == 0
     ix = indices[keep]
     out["valid"][ix] = True
+    if manual:
+        for i in range(k):
+            out[f"amp_se_{i+1}"][ix] = a[keep, i] * se_log[keep, i]
+        if cfg.background is None:
+            # At B=0 the solver retains a small positive tangent scale.
+            out["background_se"][ix] = pars[keep, -1] * se_log[keep, -1]
+    # A correlation of the local inverse information, normalized in log
+    # coordinates. Sorting the lifetimes does not reorder the eigensystem.
+    # With a fixed intercept there is no adjustable coupling (coded 0).
+    # At fitted B=0 this describes the unconstrained tangent only.
+    if cfg.background is None:
+        slow = k + order[keep, -1]
+        row = np.flatnonzero(keep)
+        cov = (vec[row, slow] * vec[keep, -1] / eigen[keep]).sum(axis=1)
+        corr = cov / np.sqrt(invdiag[row, slow] * invdiag[keep, -1])
+        out["slow_bg_corr"][ix] = np.clip(corr, -1., 1.)
+    else:
+        out["slow_bg_corr"][ix] = 0.
     if cfg.export_axis:
         # Derivatives match the UNSORTED solver order. Use the full local
         # covariance (not a sum of marginal lifetime errors). At a boundary
@@ -755,24 +983,32 @@ def _record(out, indices, result, grid: _Grid, cfg: FitConfig):
         score = np.einsum("bi,bij->bj", grad/scale[keep, :2*k], vec[keep, :2*k, :])
         out["tau_export_se"][ix] = np.sqrt(np.sum(score**2/eigen[keep], axis=1))
     a, tau, err = a[keep], tau[keep], err[keep]
+    fraction = area[keep] / area[keep].sum(axis=1, keepdims=True)
+    if not manual or sum(cfg.tau_fix) < k:
+        out["max_relative_se"][ix] = np.nanmax(err/tau, axis=1) if manual else (err/tau).max(1)
+    flags = ((out["max_relative_se"][ix] >= .5).astype(np.int16)
+             | 2 * (np.abs(out["slow_bg_corr"][ix]) >= .95)
+             | 4 * (out["start_spread"][ix] >= stability.LOG_SPREAD_WARNING)
+             | 16 * (sorted_tau[keep, -1] > grid.n * cfg.dt_ns))
+    out["warning_flags"][ix] = flags
+    out["reliability"][ix] = np.where(flags, 1, 2)
     out["background"][ix] = bg[keep]
-    observations = len(grid.left) + int(cfg.background_width > 0)
-    out["quality"][ix] = dev[keep] / (observations - p)
+    out["quality"][ix] = dev[keep] / (observations - free)
     if cfg.loss == "measured_wls":
-        out["wls_reduced"][ix] = result[keep, p] / (observations - p)
+        out["wls_reduced"][ix] = result[keep, p] / (observations - free)
     else:
-        out["bic"][ix] = dev[keep] + p * np.log(observations)
+        out["bic"][ix] = dev[keep] + free * np.log(observations)
     if k == 1:
         out["tau_amp"][ix] = out["tau_int"][ix] = tau[:, 0]
     else:
         out["used_components"][ix] = k
-        out["max_relative_se"][ix] = (err / tau).max(1)
         out["tau_amp"][ix] = (a * tau).sum(1) / a.sum(1)
         out["tau_int"][ix] = (a * tau**2).sum(1) / (a * tau).sum(1)
     for i in range(k):
         out[f"amp_{i+1}"][ix] = a[:, i]
         out[f"tau_{i+1}"][ix] = tau[:, i]
         out[f"tau_se_{i+1}"][ix] = err[:, i]
+        out[f"window_fraction_{i+1}"][ix] = fraction[:, i]
 
 
 def _copy_rejection(out, rows):
@@ -783,7 +1019,7 @@ def _copy_rejection(out, rows):
                 out[key][rows] = out["status"][rows]
 
 
-def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference):
+def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference, *, candidates=None):
     """Compete complete, independently estimated models, not individual terms.
 
     All candidates share y, time origin, grouping, reference and pixel support.
@@ -791,13 +1027,26 @@ def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference):
     by a data-only term. N counts time groups plus one independent reference
     total, never the number of photons. Only valid candidates enter the sort.
     """
+    def solve(values, indices, spec, control, refused=None):
+        diagnostics = {}
+        result = _fit_batch(xp, y, spec, control, cancel, reference, diagnostics=diagnostics)
+        for field, scores in diagnostics.items():
+            values[field][indices] = scores
+        _record(values, indices, result, spec, control, candidates=refused)
+
     k = cfg.components
+    if cfg.manual_parameters and any(t is not None and t >= grid.hi for t in cfg.tau_init):
+        # An automatic start can shorten the default lifetime range for
+        # just one subset of a map. Never silently clip its manual seeds.
+        out["status"][rows] = 4
+        return
     if cfg.model_choice == "strict" or k == 1:
-        _record(out, rows, _fit_batch(xp, y, grid, cfg, cancel, reference), grid, cfg)
+        solve(out, rows, grid, cfg, candidates)
         return
     best = np.full(len(y), np.inf)
     second = np.full(len(y), np.inf)
     rr = np.arange(len(y))
+    highest = None
     for order in range(1, k + 1):
         _check(cancel)
         control = replace(cfg, components=order, model_choice="strict")
@@ -807,26 +1056,36 @@ def _fit_orders(out, rows, xp, y, grid, cfg, cancel, reference):
             out[key][rows] = 11
             continue
         values = _empty(len(y), order)
-        _record(values, rr, _fit_batch(xp, y, spec, control, cancel, reference), spec, control)
+        if order == k and candidates is not None:
+            highest = empty_candidates(len(y), cfg)
+        solve(values, rr, spec, control, highest)
         out[f"bic_{order}"][rows] = values["bic"]
         out[key][rows] = values["status"]
         criterion = np.where(values["valid"], values["bic"], np.inf)
         better = criterion < best - 1.e-7
         second = np.where(better, best, np.minimum(criterion, second))
         best = np.where(better, criterion, best)
-        if better.any():
+        update = better | ~np.isfinite(best)
+        if update.any():
             # Ascending order means no stale higher-order entries survive.
-            selected = rows[better]
+            # If all fail, retain diagnostics for the last attempted order.
+            selected = rows[update]
             for field, array in values.items():
                 if field != "counts":
-                    out[field][selected] = array[better]
-            out["used_components"][selected] = order
-            if order == 1:
-                out["max_relative_se"][selected] = values["tau_se_1"][better] / values["tau_1"][better]
+                    out[field][selected] = array[update]
+            out["used_components"][rows[better]] = order
     gap = np.isfinite(second)
     out["bic_gap"][rows[gap]] = np.maximum(0., second[gap] - best[gap])
+    out["warning_flags"][rows[gap & (out["bic_gap"][rows] < 2.)]] |= 8
+    out["warning_flags"][rows[~gap & np.isfinite(best)]] |= 32
+    out["reliability"][rows[out["warning_flags"][rows] != 0]] = 1
     failed = rows[~np.isfinite(best)]
     out["status"][failed] = out["requested_status"][failed]
+    if highest is not None and failed.size:
+        # Never mix a rejected higher order with an accepted BIC model.
+        # Nor may a failed lower order stand in for the requested one.
+        for key, array in highest.items():
+            candidates[key][failed] = array[~np.isfinite(best)]
 
 
 def _early_excess(y, total, grid, fixed):
@@ -859,10 +1118,11 @@ def _early_excess(y, total, grid, fixed):
     return strong
 
 
-def _run(data, cfg, grid, xp, progress, cancel):
+def _run(data, cfg, grid, xp, progress, cancel, *, candidates=None):
     shape = data.shape[:-1]
     size = int(np.prod(shape))
-    out = _empty(size, cfg.components, cfg.model_choice, cfg.loss, cfg.export_axis)
+    out = _empty(size, cfg.components, cfg.model_choice, cfg.loss, cfg.export_axis,
+                 manual=cfg.manual_parameters)
     budget = 1_048_576 if xp is not np else 131_072
     contiguous = data.reshape(size, -1) if data.flags.c_contiguous or not shape else None
     width = data.shape[-1] if contiguous is None else grid.n + cfg.background_width
@@ -904,7 +1164,8 @@ def _run(data, cfg, grid, xp, progress, cancel):
         fit = good & ~low & decay & ~drift
         if np.any(fit):
             extra = reference[fit] if reference is not None else None
-            _fit_orders(out, rows[fit], xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel, extra)
+            _fit_orders(out, rows[fit], xp, np.ascontiguousarray(y[fit]), grid, cfg, cancel,
+                        extra, candidates=candidates)
         if progress:
             progress(sl.stop, size)
     _check(cancel)
@@ -921,6 +1182,15 @@ def fit_map(
         raise ValueError("需要非空的数值计数矩阵，最后一维为时间道")
     grid = _grid(cfg, data.shape[-1])
     _check(cancel)
+
+    def run(xp, backend, note):
+        # A CPU retry must start with fresh companion arrays, even if CUDA
+        # failed after producing some intermediate rows.
+        shape = data.shape[:-1]
+        records = empty_candidates(int(np.prod(shape)), cfg)
+        maps = _run(data, cfg, grid, xp, progress, cancel, candidates=records)
+        return MapResult(maps, backend, note, {k: v.reshape(shape) for k, v in records.items()})
+
     note = ""
     if cfg.backend != "cpu":
         available, reason = cuda_status()
@@ -929,8 +1199,7 @@ def fit_map(
                 import cupy as cp
                 import cupyx
                 with cupyx.errstate(linalg="raise"):
-                    maps = _run(data, cfg, grid, cp, progress, cancel)
-                return MapResult(maps, "cuda", reason)
+                    return run(cp, "cuda", reason)
             except FitCancelled:
                 raise
             except Exception as exc:
@@ -940,7 +1209,7 @@ def fit_map(
         if cfg.backend == "cuda":
             raise RuntimeError(reason)
         note = reason + "；已使用 CPU"
-    return MapResult(_run(data, cfg, grid, np, progress, cancel), "cpu", note)
+    return run(np, "cpu", note)
 
 
 def fit_trace(y, cfg: FitConfig) -> PointResult:
@@ -991,4 +1260,32 @@ def trace_components(n_bins: int, cfg: FitConfig, values: dict):
         native[:used, cfg.start:grid.stop] = tail
         model[cfg.start:grid.stop] = tail.sum(axis=0) + values["background"]
         grouped[:used] = np.add.reduceat(tail, grid.left, axis=1)
+    return native, grouped, model
+
+
+def replay_candidate(y, cfg: FitConfig, candidate: dict, backend: str = "cpu",
+                     note: str = "") -> PointResult:
+    """Explicit diagnostic replay only. No fitting or changes to accepted maps."""
+    y = np.asarray(y)
+    if y.ndim != 1:
+        raise ValueError("候选回放需要一维时间直方图")
+    a, tau, bg = rejected.parameters(cfg, candidate)
+    grid = _grid(cfg, len(y))
+    t = cfg.dt_ns * (grid.centers + cfg.start)
+    observed = _bin(y, grid, cfg)
+    theta = np.log(np.r_[a, tau])[None, :]
+    fitted = _model(np, theta, grid.left, grid.widths, replace(cfg, background=bg))[0]
+    return PointResult(candidate, t, observed, fitted, observed-fitted, backend, note)
+
+
+def candidate_components(n_bins: int, cfg: FitConfig, candidate: dict):
+    """Native and grouped rejected predictions for an explicitly chosen record."""
+    a, tau, bg = rejected.parameters(cfg, candidate)
+    grid = _grid(cfg, n_bins)
+    native = np.full((cfg.components, n_bins), np.nan)
+    model = np.full(n_bins, np.nan)
+    tail = a[:, None] * np.exp(-cfg.dt_ns*np.arange(grid.n)/tau[:, None])
+    native[:, cfg.start:grid.stop] = tail
+    model[cfg.start:grid.stop] = tail.sum(axis=0) + bg
+    grouped = np.add.reduceat(tail, grid.left, axis=1)
     return native, grouped, model

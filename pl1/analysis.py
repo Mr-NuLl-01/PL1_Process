@@ -27,9 +27,23 @@ class Settings:
     gate_mode: str = "manual"
     occupied_stop: bool = False
 
+    peak_start: int | None = None
+    peak_stop: int | None = None
+    peak_rebin: int | None = None
+    peak_offset: int = 0
+    reference_radius: int = 16
+    engine: str = "native"
+
+    def search(self, active):
+        return (active[0] if self.peak_start is None else self.peak_start,
+                active[1] if self.peak_stop is None else self.peak_stop)
+
     def dump(self):
-        return {**asdict(self.fit), "radius": self.radius, "gate_mode": self.gate_mode,
-                "occupied_stop": self.occupied_stop}
+        fields = asdict(self)
+        options = fields.pop("fit")
+        for key in ("tau_init", "amp_init", "tau_fix", "amp_fix"):
+            options[key] = list(options[key])
+        return {**options, **fields}
 
 
 @dataclass(frozen=True)
@@ -37,6 +51,49 @@ class MapRun:
     settings: Settings
     result: Any
     seconds: float
+    include_candidates: bool = False
+    accepted_maps: dict | None = None
+    engine_data: dict | None = None
+
+    def policy(self):
+        maps = self.result.maps
+        valid = int(maps["valid"].sum())
+        count = int(maps["candidate_mask"].sum())
+        return dict(engine=self.settings.engine, include_candidates=self.include_candidates, candidate_count=count,
+                    last_iteration_count=int(maps["last_iteration_mask"].sum()),
+                    unavailable_count=int(maps["valid"].size)-valid-count, valid=valid)
+
+    def with_candidates(self, enabled):
+        """Change displayed estimates only. Never mutate or refit the snapshot."""
+        if type(enabled) is not bool:
+            raise ValueError("候选开关应为布尔值")
+        if enabled == self.include_candidates:
+            return self
+        base = self.accepted_maps if self.include_candidates else self.result.maps
+        if not enabled:
+            return replace(self, result=replace(self.result, maps=base),
+                           include_candidates=False, accepted_maps=None)
+        mask = base["candidate_mask"]
+        selected = dict(base, candidate_included=mask)
+        fields = self.result.candidates
+        if np.any(mask):
+            fields = {**fields, **_fractions(fields, self.settings.fit.components)}
+            for key in _candidate_estimates(self.settings.fit.components):
+                if key in fields and key in selected:
+                    v = np.where(mask, fields[key], base[key])
+                    v.flags.writeable = False
+                    selected[key] = v
+        return replace(self, result=replace(self.result, maps=selected),
+                       include_candidates=True, accepted_maps=base)
+
+
+def _candidate_estimates(k):
+    # Statistical validity, diagnostics, selected order and all standard errors
+    # stay on the original acceptance mask even when a rejected fit is shown.
+    yield from ("tau_amp", "tau_int", "background", "quality", "wls_reduced")
+    for j in range(1, k+1):
+        for field in ("tau", "amp", "fraction", "alpha", "window_fraction"):
+            yield f"{field}_{j}"
 
 
 def _int(value, low, high, label):
@@ -66,6 +123,13 @@ def _real(value, label, *, low=0, optional=False):
 
 
 def make_settings(dataset: Dataset, params: dict) -> Settings:
+    from .engines import ENGINES
+    engine = params.get("engine","native")
+    if not isinstance(engine,str) or engine not in ENGINES:
+        raise ValueError("未登记的拟合引擎")
+    bounds_policy = params.get("bounds_policy","wide")
+    if bounds_policy not in ("wide","legacy"):
+        raise ValueError("未知寿命边界策略")
     length = dataset.counts.shape[-1]
     active = dataset.metadata.get("active_bins") or [0, length]
     mode = params.get("gate_mode", "manual")
@@ -100,22 +164,44 @@ def make_settings(dataset: Dataset, params: dict) -> Settings:
         raise ValueError("计算后端应为 auto、cpu 或 cuda")
     # Not enough observations for the fit and at least one residual degree of freedom.
     fixed = _real(params.get("background"), "固定背景", optional=True)
-    minimum = 2 * (1 if choice == "bic" else components) + int(fixed is None) + 1
-    if mode == "manual" and (stop <= start or math.ceil((stop - start) / rebin) < minimum):
-        raise ValueError(f"拟合窗口过窄，至少需要 {minimum} 个合并后的时间点。请扩大区间或提高 Res。")
+    rows = {}
+    for name in ("tau_init", "amp_init", "tau_fix", "amp_fix"):
+        items = params.get(name, ())
+        if not isinstance(items, (list, tuple)) or len(items) not in (0, components):
+            raise ValueError(f"{name} 需要与指数项数相符的数组")
+        rows[name] = tuple(items)
     tau_min = _real(params.get("tau_min_ns"), "τ 下界", optional=True)
     tau_max = _real(params.get("tau_max_ns"), "τ 上界", optional=True)
     if tau_min == 0 or tau_max == 0 or (tau_min and tau_max and tau_min >= tau_max):
         raise ValueError("τ 范围应满足 0 < 下界 < 上界")
     cfg = fit.FitConfig(
         dt_ns=dataset.bin_ns, start=start, stop=stop, components=components, rebin=rebin,
+        bounds_policy=bounds_policy,
         min_counts=_real(params.get("min_counts", 50), "最低光子数"),
         backend=backend, tau_min_ns=tau_min, tau_max_ns=tau_max, max_iter=iters,
         background=fixed, background_start=params.get("background_start"),
         background_stop=params.get("background_stop"), model_choice=choice, loss=loss, export_axis=export_axis,
     )
+    cfg = replace(cfg, **rows, amp_min=_real(params.get("amp_min"), "振幅下界", optional=True),
+                  amp_max=_real(params.get("amp_max"), "振幅上界", optional=True))
+    fit.validate_parameters(cfg)
+    if mode == "manual" and (stop <= start or math.ceil((stop-start)/rebin) < cfg.minimum_groups):
+        raise ValueError(f"拟合窗口过窄，至少需要 {cfg.minimum_groups} 个合并后的时间点。请扩大区间或提高 Res。")
     fit.validate_background(cfg, length, active, check_overlap=mode == "manual")
-    return Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode, occupied_stop)
+    def optional_int(key, low, high):
+        return None if params.get(key) is None else _int(params[key], low, high, key)
+    s = Settings(cfg, _int(params.get("radius", 0), 0, 4, "空间半径"), mode, occupied_stop,
+                 optional_int("peak_start", active[0], active[1]-1),
+                 optional_int("peak_stop", active[0]+1, active[1]),
+                 optional_int("peak_rebin", 1, length),
+                 _int(params.get("peak_offset", 0), -length, length, "峰偏移"),
+                 _int(params.get("reference_radius", 16), 0, max(16, length), "参考半径"), engine)
+    lo, hi = s.search(active)
+    if hi <= lo:
+        raise ValueError("寻峰范围为空")
+    if mode not in gating.INDEPENDENT and s.peak_offset:
+        raise ValueError("峰偏移只适用于独立定位模式")
+    return s
 
 
 def resolution_options(n: int):
@@ -155,9 +241,13 @@ def _spatial_map(data, settings, progress, cancel, active, global_peak):
     r = settings.radius
     h, w, n = data.shape
     if not r:
-        return gating.apply(data, settings.fit, settings.gate_mode, active, global_peak, progress, cancel)
+        from .parallel import worker_count, run_tiles
+        workers = worker_count(data.shape, settings)
+        if workers > 1:
+            return run_tiles(data, settings, active, global_peak, workers, progress, cancel)
+        return gating.apply(data, settings.fit, settings.gate_mode, active, global_peak, progress, cancel, settings=settings)
     height = max(1, (16 << 20) // max(1, w * n * 8))
-    full = {}
+    full, candidates = {}, {}
     backends = []
     notes = []
     for first in range(0, h, height):
@@ -187,17 +277,19 @@ def _spatial_map(data, settings, progress, cancel, active, global_peak):
                 target = areas == area
                 cfg = replace(settings.fit, background=settings.fit.background * int(area))
                 src = tile[target]
-            res = gating.apply(src, cfg, settings.gate_mode, active, global_peak, advance, cancel)
+            res = gating.apply(src, cfg, settings.gate_mode, active, global_peak, advance, cancel, settings=settings)
             offset += src.size // n
             if res.backend != "none" and res.backend not in backends:
                 backends.append(res.backend)
             if res.note and res.note not in notes:
                 notes.append(res.note)
-            for key, values in res.maps.items():
-                if key not in full:
-                    full[key] = np.empty((h, w), dtype=values.dtype)
-                full[key][first:last][target] = values
-    return fit.MapResult(maps=full, backend="+".join(backends) or "none", note=" / ".join(notes))
+            for output, arrays in ((full, res.maps), (candidates, res.candidates)):
+                for key, values in arrays.items():
+                    if key not in output:
+                        output[key] = np.empty((h, w), dtype=values.dtype)
+                    output[key][first:last][target] = values
+    return fit.MapResult(maps=full, backend="+".join(backends) or "none",
+                         note=" / ".join(notes), candidates=candidates)
 
 
 def _safe(value):
@@ -227,6 +319,24 @@ _METRICS = {
     "origin_decades": ("外推放大 · 快慢比", "Origin shift in log10 amplitude ratio", "decades", "magma"),
     "tau_export_se": ("对照寿命 · 局部标准误", "Export-axis local standard error", "ns", "magma"),
     "peak_bin": ("自动峰位", "Detected peak", "native bin", "cividis"),
+    "raw_peak_bin": ("原始最高道", "First native maximum", "native bin", "cividis"),
+    "peak_ties": ("原始最高点个数", "Native maxima", "bins", "cividis"),
+    "group_peak_bin": ("最高组起点", "Maximum group start", "native bin", "cividis"),
+    "pulse_peak_bin": ("邻道支持峰", "Supported peak", "native bin", "cividis"),
+    "reference_peak_bin": ("全图参考峰", "Frame reference", "native bin", "cividis"),
+    "support_pixels": ("实际支持像素数", "Spatial support", "pixels", "viridis"),
+    "free_parameters": ("自由参数数", "Free parameters", "", "viridis"),
+    "dof": ("残差自由度", "Residual degrees of freedom", "", "viridis"),
+    "background_se": ("背景标准误", "Background SE", "counts/bin", "magma"),
+    "evaluation_only": ("全参数固定", "Evaluation only", "0 / 1", "grayscale"),
+    "reliability": ("可靠性提示", "Reliability screen", "code", "viridis"),
+    "converged": ("数值收敛", "Convergence", "0 / 1", "grayscale"),
+    "warning_flags": ("诊断警告位", "Warning flags", "mask", "cividis"),
+    "start_count": ("初值数", "Initializations", "", "viridis"),
+    "near_count": ("近优解数", "Near-optimal starts", "", "viridis"),
+    "start_spread": ("近优寿命分歧", "Maximum absolute log lifetime ratio", "", "magma"),
+    "slow_bg_corr": ("慢寿命与背景相关", "Slow lifetime-background correlation", "", "balance"),
+    "info_min_eigen": ("归一化信息矩阵最小特征值", "Minimum normalized information eigenvalue", "", "magma"),
     "gate_start": ("实际拟合起点", "Actual fit start", "native bin", "cividis"),
     "background": ("常数背景", "Constant background", "counts/bin", "cividis"),
     "quality": ("Poisson 偏差 / 自由度", "Poisson deviance / dof", "", "cividis"),
@@ -236,6 +346,9 @@ _METRICS = {
     "requested_status": ("最高阶原始状态", "Requested order status", "code", "turbo"),
     "max_relative_se": ("最大相对标准误", "Maximum lifetime SE / lifetime", "", "magma"),
     "bic_gap": ("前两名 BIC 差值", "BIC gap: next minus best", "", "cividis"),
+    "candidate_mask": ("可回放异常候选", "Available rejected candidates", "0 / 1", "grayscale"),
+    "last_iteration_mask": ("未收敛·末次迭代候选", "Unconverged last iterate", "0 / 1", "grayscale"),
+    "candidate_included": ("已纳入异常候选", "Included rejected candidates", "0 / 1", "grayscale"),
     "valid": ("有效像素", "Validity mask", "0 / 1", "grayscale"),
     "status": ("状态码", "Fit status", "code", "turbo"),
     "preview_ns": ("文件预览值", "File preview (not refitted)", "ns", "inferno"),
@@ -249,8 +362,10 @@ for _i in range(1, 4):
     _METRICS[f"status_{_i}"] = (f"候选 {_i} 阶状态", f"Status order {_i}", "code", "turbo")
     _METRICS[f"tau_{_i}"] = (f"分量寿命 τ{_i}", f"Lifetime {_i}", "ns", "inferno")
     _METRICS[f"amp_{_i}"] = (f"分量振幅 A{_i}", f"Amplitude {_i}", "counts/bin", "viridis")
+    _METRICS[f"amp_se_{_i}"] = (f"振幅 A{_i} 标准误", f"Amplitude {_i} SE", "counts/bin", "magma")
     _METRICS[f"tau_se_{_i}"] = (f"τ{_i} 标准误", f"Lifetime {_i} SE", "ns", "cividis")
     _METRICS[f"fraction_{_i}"] = (f"积分占比 f{_i}", f"Integrated fraction {_i}", "", "viridis")
+    _METRICS[f"window_fraction_{_i}"] = (f"有限窗贡献 {_i}", f"In-gate signal fraction {_i}", "", "viridis")
     _METRICS[f"alpha_{_i}"] = (f"振幅占比 α{_i}", f"Amplitude fraction {_i}", "", "viridis")
 
 
@@ -303,7 +418,7 @@ def pooled_reference(global_trace, cfg):
                 counts=float(y.sum()), units="counts/native bin, entire channel and frame")
 
 
-def _background_check(raw, native_model, bounds, cfg, result, global_trace):
+def _background_check(raw, native_model, bounds, cfg, result, global_trace, *, candidate=False):
     """Trace diagnostics in native channels, independent of plot scaling.
 
     Late bins need not be dark. Their arithmetic means are empirical checks,
@@ -311,7 +426,7 @@ def _background_check(raw, native_model, bounds, cfg, result, global_trace):
     """
     x0, y0, x1, y1 = bounds
     pixels = (x1 - x0 + 1) * (y1 - y0 + 1)
-    b = result.values["background"] if result.values["valid"] else None
+    b = result.values["background"] if result.values["valid"] or candidate else None
 
     def region(a, z, is_reference=False):
         obs = raw[a:z]
@@ -343,6 +458,25 @@ def _background_check(raw, native_model, bounds, cfg, result, global_trace):
                 blocks=[region(a, z) for a, z in zip(edges[:-1], edges[1:])])
 
 
+def residual_diagnostics(result, cfg):
+    y, mu = result.observed, result.fitted
+    raw = y-mu
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = np.where(y > 0, y*np.log(y/mu), 0.)-raw
+        residuals = dict(raw=raw, pearson=raw/np.sqrt(mu),
+                         deviance=np.sign(raw)*np.sqrt(2*np.maximum(d, 0.)),
+                         device=raw/np.sqrt(np.maximum(1., y)))
+    segments = []
+    if len(y):
+        for ix in np.array_split(np.arange(len(y)), min(3, len(y))):
+            obs, pred = y[ix].sum(), mu[ix].sum()
+            segments.append(dict(start=cfg.start+ix[0]*cfg.rebin,
+                                 stop=min(cfg.stop, cfg.start+(ix[-1]+1)*cfg.rebin),
+                                 observed=obs, expected=pred,
+                                 pearson_sum=(obs-pred)/np.sqrt(pred) if pred > 0 else None))
+    return dict(residuals=residuals, segments=segments)
+
+
 class Analysis:
     """All methods read a stable dataset. The caller controls publication of results."""
 
@@ -372,7 +506,17 @@ class Analysis:
                              rebin=self.preferred_rebin, radius=0, backend="auto",
                              background=None, background_start=None, background_stop=None,
                              tau_min_ns=None, tau_max_ns=None, max_iter=80,
-                             model_choice="strict", loss="poisson", export_axis=False, occupied_stop=False)
+                             model_choice="strict", loss="poisson", export_axis=False, occupied_stop=False,
+                             peak_start=None, peak_stop=None, peak_rebin=None, peak_offset=0, reference_radius=16)
+
+    def desktop_defaults(self):
+        """Explicit desktop policy, independent of legacy recipe and API defaults."""
+        start = self.defaults["start"]
+        if self.active[1]-start <= 3*self.preferred_rebin:
+            start = self.active[0]
+        return dict(self.defaults, start=start, backend="cpu", gate_mode="manual", loss="measured_wls",
+                    engine="native", bounds_policy="wide",
+                    tau_init=[], amp_init=[], tau_fix=[], amp_fix=[], amp_min=None, amp_max=None)
 
     def describe(self):
         return _safe(dict(
@@ -398,6 +542,12 @@ class Analysis:
         return (_int(x0, 0, self.width-1, "左"), _int(y0, 0, self.height-1, "上"),
                 _int(x1, x0, self.width-1, "右"), _int(y1, y0, self.height-1, "下"))
 
+    def reference_peak(self, settings):
+        search = settings.search(self.active)
+        if tuple(self.active) == search:
+            return self.peak
+        return int(gating.supported_peak(self.global_trace, search))
+
     def _point_input(self, point, settings: Settings):
         x0, y0, x1, y1 = bounds = self.selection(point, settings.radius)
         raw = self.counts[y0:y1+1, x0:x1+1].sum(axis=(0, 1), dtype=np.float64)
@@ -406,12 +556,30 @@ class Analysis:
             cfg = replace(cfg, background=cfg.background * (x1 - x0 + 1) * (y1 - y0 + 1))
         return bounds, raw, cfg
 
-    def _pack_trace(self, stored, backend, note, bounds, raw, settings, cfg, source, point):
+    def _pack_trace(self, stored, backend, note, bounds, raw, settings, cfg, source, point,
+                    candidate=None):
+        replayable = bool(candidate and candidate["available"])
+        reason = fit.STATUS.get(int(stored["status"]), "未识别状态")
+        if candidate:
+            reason += " · 异常候选（无效）" if replayable else " · 无可回放候选"
+            if candidate.get("last_iteration"):
+                reason += " · 未收敛·末次迭代"
+        elif stored["status"] == 4 and not stored["converged"]:
+            reason += " · 未生成可回放候选"
         actual = stored.get("gate_start", cfg.start)
         if np.isfinite(actual):
             cfg = replace(cfg, start=int(actual))
-            result = fit.replay_trace(raw, cfg, stored, backend, note)
-            native_parts, grouped_parts, native_model = fit.trace_components(len(raw), cfg, stored)
+            if replayable:
+                result = fit.replay_candidate(raw, cfg, candidate, backend, note)
+                native_parts, grouped_parts, native_model = fit.candidate_components(len(raw), cfg, candidate)
+                # Use the original status record. A curve is displayable even
+                # though the original fitted parameters were rejected.
+                shown = {k: candidate[k] for k in _candidate_estimates(cfg.components)
+                         if k in candidate and k in stored}
+                result = replace(result, values={**stored, **shown})
+            else:
+                result = fit.replay_trace(raw, cfg, stored, backend, note)
+                native_parts, grouped_parts, native_model = fit.trace_components(len(raw), cfg, stored)
         else:
             # No usable interval: preserve the unmodified raw trace, but no
             # invented fitted samples or placeholder fit at the window start.
@@ -426,47 +594,91 @@ class Analysis:
         local = int(gating.supported_peak(raw, self.active, stop=cfg.stop))
         hi = cfg.stop
         measured_peak = int(np.argmax(raw[lo:hi])) + lo if np.any(raw[lo:hi]) else None
+        a, z = settings.search(self.active)
+        width = settings.peak_rebin or cfg.rebin
+        left, grouped = gating.peak_grid(raw, (a, z), width)
+        ties = np.flatnonzero(raw[a:z] == raw[a:z].max()) + a if raw[a:z].any() else []
+        groups = left[grouped == grouped.max()] if grouped.any() else []
+        x0, y0, x1, y1 = bounds
+        values["support_pixels"] = (x1-x0+1)*(y1-y0+1)
         gate_check = dict(mode=settings.gate_mode, measured_max=measured_peak,
+                          raw_peaks=ties, group_peaks=groups,
+                          group_peak=groups[0] if len(groups) else None,
+                          group_stop=min(z, (groups[0]//width+1)*width) if len(groups) else None,
+                          pulse_peak=values["pulse_peak_bin"], reference_peak=values["reference_peak_bin"],
+                          search_start=a, search_stop=z,
                           local_peak=None if local < 0 else local,
                           global_peak=None if self.peak < 0 else self.peak,
                           start=actual, stop=cfg.stop,
                           nominal_start=settings.fit.start,
                           before_peak=bool(local >= 0 and actual < local))
         return _safe(dict(
-            raw=raw, bounds=list(bounds), center=[int(point["x"]), int(point["y"])],
+            **residual_diagnostics(result, cfg), raw=raw, bounds=list(bounds), center=[int(point["x"]), int(point["y"])],
             total=float(raw.sum()), values=values, source=source,
             time=result.time_ns, obs=result.observed, model=result.fitted, residual=result.residual,
             native_model=native_model, native_components=native_parts, components=grouped_parts,
-            background_check=_background_check(raw, native_model, bounds, cfg, result, self.global_trace),
+            candidate=candidate,
+            background_check=_background_check(raw, native_model, bounds, cfg, result, self.global_trace,
+                                               candidate=replayable),
             gate_check=gate_check, backend=result.backend, note=result.note,
             settings={**settings.dump(), "start": cfg.start},
-            reason=fit.STATUS.get(int(values["status"]), "未识别状态"),
+            reason=reason,
         ))
 
-    def point(self, point, settings: Settings):
+    def point(self, point, settings: Settings, *, engine_dir=None):
+        if settings.engine != "native":
+            from .engines import external
+            return external(self,settings,engine_dir,point=point)
         bounds, raw, cfg = self._point_input(point, settings)
-        result = gating.apply(raw, cfg, settings.gate_mode, self.active, self.peak)
+        cfg = replace(cfg, backend="cpu")
+        result = gating.apply(raw, cfg, settings.gate_mode, self.active,
+                              self.reference_peak(settings), settings=settings)
         stored = {key: value.item() for key, value in result.maps.items()}
-        return self._pack_trace(stored, result.backend, result.note, bounds, raw, settings, cfg, "live", point)
+        return self._pack_trace(stored, result.backend, result.note, bounds, raw, settings, cfg,
+                                "live", point, fit.candidate_point(result.candidates))
 
     def map_point(self, point, run: MapRun):
         """Reconstruct a selected map pixel from the prior exact fit snapshot."""
         if point.get("roi") is not None:
             raise ValueError("整图结果只对应单个像素或该像素的拟合邻域，不适用于任意选区。")
+        if run.settings.engine != "native":
+            from .engines import ENGINES
+            return ENGINES[run.settings.engine].replay(self,point,run)
         x = _int(point["x"], 0, self.width-1, "X")
         y = _int(point["y"], 0, self.height-1, "Y")
         bounds, raw, cfg = self._point_input(point, run.settings)
-        values = {key: value[y, x].item() for key, value in run.result.maps.items()}
+        # Point replay is independent of the current map inclusion policy.
+        accepted = run.accepted_maps if run.include_candidates else run.result.maps
+        values = {key: value[y, x].item() for key, value in accepted.items()
+                  if key not in ("candidate_mask", "candidate_included", "last_iteration_mask")}
         return self._pack_trace(values, run.result.backend, run.result.note, bounds, raw,
-                                run.settings, cfg, "map", point)
+                                run.settings, cfg, "map", point,
+                                fit.candidate_point(run.result.candidates, (y,x)))
 
-    def run(self, settings: Settings, progress=None, cancel=None):
+    def run(self, settings: Settings, progress=None, cancel=None, *, engine_dir=None):
+        if settings.engine != "native":
+            from .engines import external
+            return external(self,settings,engine_dir,progress=progress,cancel=cancel)
         start = time.perf_counter()
-        result = _spatial_map(self.counts, settings, progress, cancel, self.active, self.peak)
+        result = _spatial_map(self.counts, settings, progress, cancel, self.active,
+                              self.reference_peak(settings))
+        r = settings.radius
+        def span(n):
+            i = np.arange(n)
+            return np.minimum(i+r+1, n)-np.maximum(0, i-r)
+        result.maps["support_pixels"] = span(self.height)[:, None]*span(self.width)
         _cancelled(cancel)
         result.maps.update(_fractions(result.maps, settings.fit.components))
-        for array in result.maps.values():
-            array.flags.writeable = False
+        candidates = result.candidates
+        mask = candidates["available"]
+        if np.any(mask & (~np.isin(result.maps["status"], (4,5)) | result.maps["valid"])):
+            raise RuntimeError("候选掩膜与原拟合状态不一致")
+        last = mask & ~candidates["converged"] & ~candidates["evaluation_only"]
+        result.maps.update(candidate_mask=mask, candidate_included=np.zeros_like(mask),
+                           last_iteration_mask=last)
+        for arrays in (result.maps, candidates):
+            for array in arrays.values():
+                array.flags.writeable = False
         return MapRun(settings, result, time.perf_counter() - start)
 
     def experimental(self):

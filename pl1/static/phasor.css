@@ -44,3 +44,30 @@ dialog#dialog.wide:has(#ph-studio) { width:min(1200px,95vw); max-height:94vh; }
 #ph-studio .ph-reading {min-width:280px;flex:1 1 300px}
 #ph-studio .ph-fields.ph-equivalent {grid-template-columns:minmax(150px,1fr) max-content minmax(150px,1fr) minmax(72px,.6fr) max-content}
 #ph-studio .ph-equivalent span {align-self:end;height:32px;line-height:32px;color:var(--muted)}
+#ph-studio .ph-axes {display:grid;align-items:end;gap:12px;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto}
+#ph-studio .ph-axes label,#ph-studio .ph-view label,#ph-studio .ph-bounds label {display:flex;align-items:center;gap:8px;white-space:nowrap;color:var(--second);font-size:12px}
+#ph-studio .ph-axes select {width:100%;min-width:0;font-size:13px}
+#ph-studio .ph-view,#ph-studio .ph-bounds {font-size:12px;flex-wrap:wrap;color:var(--second);margin:5px 0 8px;gap:12px}
+#ph-studio .ph-view select,#ph-studio .ph-bounds input {width:88px;font-size:12px;height:28px;margin:0}
+#ph-studio .ph-bounds input {width:100px}
+#ph-studio .ph-view .text-btn,#ph-studio .ph-bounds .text-btn {font-size:12px;color:var(--accent-ink)}
+#ph-studio #ph-means {display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--second)}
+#ph-studio #ph-means span {padding:5px 8px;border-left:3px solid;background:var(--wash);margin-top:7px;border-radius:3px}
+#ph-studio .ph-controls {flex-wrap:wrap;gap:6px}
+#ph-studio .ph-controls input {width:82px}
+#ph-studio .ph-toolbar .text-btn {font-size:12px;padding-inline:4px}
+#ph-studio .ph-actions .button {padding-inline:8px}
+#ph-studio .ph-actions #ph-scope {width:115px}
+#ph-studio .ph-actions .ph-reading {min-width:220px;flex:1 1 240px}
+#ph-studio .ph-bar[hidden] {display:none}
+@media(max-height:820px) {
+  #ph-studio #ph-graphic {display:block;max-height:48vh;aspect-ratio:1152/446;width:auto;max-width:100%;margin-inline:auto}
+  #ph-studio .ph-view {margin:3px 0 5px}
+  #ph-studio .ph-actions {gap:5px}
+  #ph-studio .ph-actions .ph-reading {font-size:11.5px}
+  #ph-studio .ph-actions .button {padding-inline:6px}
+}
+@media(max-width:760px) {
+  #ph-studio .ph-axes {grid-template-columns:minmax(0,1fr) auto}
+  #ph-studio .ph-toolbar .ph-controls {margin-left:0}
+}

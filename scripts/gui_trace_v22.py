@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from gui_smoke import download, drag, run, wait_run
+from gui_smoke import download, drag, legacy_setup, run, wait_run
 from pl1.examples import _archive, _setup
 
 
@@ -156,6 +156,7 @@ def exercise(page, tmp, screens):
         page.click("#choose")
     choice.value.set_files([raw, raw.with_suffix(".set")])
     wait_run(page, "/192")
+    legacy_setup(page, follow=False)
     t = point(lambda: field("#start", 131))
     assert t["raw"] == original and t["settings"]["rebin"]==4
     assert t["values"]["valid"] and t["values"]["background"]==0

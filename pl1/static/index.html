@@ -10,6 +10,9 @@
 <link rel="stylesheet" href="/phasor.css">
 <link rel="stylesheet" href="/textdata.css">
 <script type="module" src="/app.js"></script>
+<link rel="stylesheet" href="/studio.css">
+<link rel="stylesheet" href="/paper.css">
+<link rel="stylesheet" href="/engines.css">
 </head>
 <body>
 <header class="topbar">
@@ -17,6 +20,7 @@
   <nav class="topnav" aria-label="主菜单">
     <button id="file-menu" class="text-btn">文件</button>
     <button id="settings-menu" class="text-btn">设置</button>
+    <button id="workspace" class="text-btn">工作区</button>
     <button id="experiment-menu" class="text-btn experiment">实验性功能</button>
     <button id="help-menu" class="text-btn">帮助</button>
   </nav>
@@ -26,6 +30,7 @@
   </div>
   <div class="actions">
     <button id="open" class="button"><i data-icon="folder"></i>打开数据</button>
+    <button id="paper" class="button"><i data-icon="picture"></i>科研绘图</button>
     <button id="export" class="button primary"><i data-icon="download"></i>导出结果</button>
     <button id="settings" class="icon-btn" title="设置与帮助" aria-label="设置与帮助"><i data-icon="settings"></i></button>
   </div>
@@ -47,6 +52,17 @@
     <div class="titlebar"><h2><i data-icon="sliders"></i>分析参数</h2><button id="reset" class="text-btn" title="恢复当前通道的默认设置"><i data-icon="reset"></i>重置</button></div>
     <form id="controls" autocomplete="off">
       <fieldset id="fit-fields">
+        <div class="field" id="engine-field">
+          <div class="label"><label for="engine">拟合引擎</label>
+            <button type="button" id="engine-config" class="text-btn">配置 ISS</button>
+          </div>
+          <select id="engine" aria-describedby="engine-notice">
+            <option value="native">Native · 自研</option>
+            <option value="iss">ISS VistaVision Tail</option>
+          </select>
+          <div id="engine-notice" role="status" hidden></div>
+          <button type="button" id="engine-align" class="text-btn" hidden>应用兼容设置</button>
+        </div>
         <section id="frame-controls" class="field" hidden>
           <label class="label" for="frame-index">采集帧 <span id="frame-caption" aria-live="polite"></span></label>
           <div class="frame-stepper">
@@ -61,7 +77,7 @@
           <label id="series-label" hidden>时间序列<input id="series" type="number" min="1" step="1"></label>
         </div>
         <div class="field">
-          <div class="label">衰减模型 <button type="button" id="protocol-open" title="按整组对齐、试算窗口和背景、切换实测加权、读取或保存参数">Poisson · 选窗与对照</button></div>
+          <div class="label">指数阶数 <select id="loss" aria-label="拟合方法" title="WLS 使用实测计数加权。低计数或零计数多时，建议另用 Poisson 核对。"><option value="measured_wls">实测加权 WLS</option><option value="poisson">Poisson</option></select></div>
           <div class="seg" id="components" role="group" aria-label="衰减模型">
             <button type="button" data-value="1" class="active">单指数</button>
             <button type="button" data-value="2">双指数</button>
@@ -69,40 +85,38 @@
           </div>
           <div id="order-options" hidden>
             <select id="model-choice" aria-label="指数阶数策略" title="择优时在完全相同的时间道和背景设置下比较有效候选；固定阶数不会降阶。">
-              <option value="bic">同窗择优 · 比较 BIC</option>
+              <option value="bic">实验性 · 同窗择优</option>
               <option value="strict">固定阶数 · 不降阶</option>
             </select>
           </div>
         </div>
-        <div class="separator"></div>
         <div class="field">
-          <div class="label">拟合区间 <div class="seg tiny" id="units" aria-label="区间单位"><button type="button" data-value="bin" class="active">bin</button><button type="button" data-value="ns">ns</button></div></div>
-          <select id="gate-mode" aria-label="拟合区间模式">
-            <option value="local_after">逐点峰后 · 默认</option>
-            <option value="local_aligned">逐点峰后 · 按整组</option>
-            <option value="local_peak">逐点峰道 · 从峰起</option>
-            <option value="shared">全图峰后 · 共用起点</option>
-            <option value="manual">手动 · 共用区间</option>
-          </select>
+          <div class="label">拟合时间窗 <div class="seg tiny" id="units" aria-label="区间单位"><button type="button" data-value="ns" class="active">ns</button><button type="button" data-value="bin">bin</button></div></div>
           <div class="row gate-row">
-            <label><span class="prefix" title="含起点">T₁</span><input id="start" aria-label="拟合起点" type="number" min="0" step="1" required></label>
+            <label><span class="prefix" title="含起点">T₁</span><input id="start" aria-label="拟合起点" type="number" min="0" step="any" required></label>
             <span class="to">–</span>
-            <label><span class="prefix" title="不含终点">T₂</span><input id="stop" aria-label="拟合终点" type="number" min="1" step="1" required></label>
+            <label><span class="prefix" title="不含终点">T₂</span><input id="stop" aria-label="拟合终点" type="number" min="0" step="any" required></label>
           </div>
-          <div class="hint-row"><span id="window-caption"></span><button type="button" class="text-btn" id="peak" title="按当前单点、邻域或选区的实测曲线寻峰，从峰后一个合并宽度开始">逐点峰后</button></div>
+          <div class="hint-row"><span id="window-caption"></span><button type="button" class="text-btn" id="gate-policy" title="展开寻峰选项">全图共用</button></div>
           <div id="edge-hint" role="status" hidden>
             <span id="edge-note"></span><button id="edge-use" class="text-btn" type="button"></button>
           </div>
         </div>
-        <label>时间分辨率 <span class="subunit">Res</span><select id="rebin" aria-label="时间分辨率"></select></label>
+        <div class="field">
+          <div class="label">时间分辨率 Res <span id="time-step" class="mono"></span></div>
+          <div id="common-res" class="seg" aria-label="常用时间分辨率" hidden></div>
+          <select id="rebin" aria-label="时间分辨率"></select>
+        </div>
         <div class="row">
-          <label title="汇总附近像素后再拟合；边缘裁切，总光子数图保持原样">空间求和<select id="radius" aria-label="空间求和"><option value="0">单像素</option><option value="1">3 × 3</option><option value="2">5 × 5</option><option value="3">7 × 7</option><option value="4">9 × 9</option></select></label>
+          <label title="汇总附近像素后再拟合；边缘裁切，总光子数图保持原样">空间 Bin<select id="radius" aria-label="空间求和"><option value="0">1 × 1</option><option value="1">3 × 3</option><option value="2">5 × 5</option><option value="3">7 × 7</option><option value="4">9 × 9</option></select></label>
           <label title="窗口内总计数小于此值的像素不参与拟合">光子阈值<input type="number" id="min-counts" min="0" step="any" required></label>
         </div>
-        <div class="field bg-setup">
+        <output id="trace-support"></output>
+        <details id="background-options" class="bg-setup">
+          <summary>背景 <span id="background-label">联合估计</span><i data-icon="down"></i></summary>
           <label>恒定背景光 <span class="subunit">B</span>
             <select id="bg-mode" aria-describedby="bg-tip">
-              <option value="joint">自动 · 逐点联合拟合</option>
+              <option value="joint">自动 · 联合拟合</option>
               <option value="reference">参考暗窗 · 联合估计</option>
               <option value="fixed">固定 · 手设或拖动 B</option>
             </select>
@@ -116,16 +130,55 @@
           </div>
           <label id="bg-fix" hidden>计数 / 像素 / 原生道<input type="number" id="background" min="0" step="any" placeholder="输入独立标定值" disabled required></label>
           <div class="bg-tip" id="bg-tip">零计数参与估计，不预扣背景。</div>
-        </div>
-        <label title="为当前整图逐像素拟合加速，非多文件批处理。点帮助查看 CUDA 安装方法。">计算后端<select id="backend" aria-label="计算后端"><option value="auto">自动选择</option><option value="cpu">CPU · 批量计算</option><option value="cuda">CUDA · GPU</option></select></label>
-        <button id="cuda-guide" type="button" class="text-btn">如何用 CUDA 加速当前整图？</button>
+        </details>
+        <details id="gate-settings">
+          <summary>寻峰与跟峰 <i data-icon="down"></i></summary>
+          <select id="gate-mode" aria-label="拟合区间模式">
+            <option value="manual">手动 · 共用区间</option>
+            <option value="local_after">逐点峰后 · 跳过一组</option>
+            <option value="local_aligned">逐点峰后 · 按整组</option>
+            <option value="local_peak">逐点峰道 · 从峰起</option>
+            <option value="shared">全图峰后 · 共用起点</option>
+            <optgroup label="独立寻峰 · 下方可设偏移">
+              <option value="raw_peak">原生最高道 · 并列取首个</option>
+              <option value="group_peak">固定最高组 · 取组首</option>
+              <option value="pulse">邻道支持峰</option>
+              <option value="near_reference">全图参考附近的原生最高道</option>
+            </optgroup>
+          </select>
+          <button type="button" class="text-btn" id="peak" title="自动从受支持峰后一个拟合组宽开始">逐点峰后</button>
+          <output id="peak-summary" aria-live="polite"></output>
+          <details id="peak-options">
+            <summary>独立寻峰设置 <i data-icon="down"></i></summary>
+            <div class="row">
+              <label>首道（含）<input type="number" id="peak-start" min="0" step="1" placeholder="采集起点"></label>
+              <label>末端（不含）<input type="number" id="peak-stop" min="1" step="1" placeholder="采集终点"></label>
+            </div>
+            <div class="row">
+              <label>寻峰组宽<input type="number" id="peak-rebin" min="1" step="1" placeholder="同拟合"></label>
+              <label>参考半径 ±<input type="number" id="reference-radius" min="0" step="1" required></label>
+            </div>
+            <label>相对峰位偏移 / bin<input type="number" id="peak-offset" step="1" required></label>
+            <p class="hint" id="peak-help"></p>
+          </details>
+        </details>
         <details id="advanced">
-          <summary>参数约束 <i data-icon="down"></i></summary>
+          <summary>参数范围与计算后端 <i data-icon="down"></i></summary>
+          <label>寿命边界<select id="bounds-policy">
+            <option value="wide">宽范围 · 默认</option>
+            <option value="legacy">旧版范围</option>
+          </select></label>
           <div class="row">
             <label>τ 下限 / ns<input type="number" id="tau-min" min="0" step="any" placeholder="自动"></label>
             <label>τ 上限 / ns<input type="number" id="tau-max" min="0" step="any" placeholder="自动"></label>
           </div>
+          <div class="row">
+            <label>振幅下限<input type="number" id="amp-min" min="0" step="any" placeholder="自动"></label>
+            <label>振幅上限<input type="number" id="amp-max" min="0" step="any" placeholder="自动"></label>
+          </div>
           <label>最大迭代数<input id="iterations" type="number" min="2" max="800" step="1" required></label>
+          <label>计算后端<select id="backend" aria-label="计算后端"><option value="auto">自动选择</option><option value="cpu">CPU · 批量计算</option><option value="cuda">CUDA · GPU</option></select></label>
+          <button id="cuda-guide" type="button" class="text-btn">如何用 CUDA 加速当前整图？</button>
         </details>
       </fieldset>
     </form>
@@ -149,6 +202,8 @@
       </div>
       <span id="area-text" hidden></span>
       <div class="grow"></div>
+      <button class="text-btn" id="flim-phasor"><i data-icon="chart"></i>FLIM Phasor</button>
+      <button class="text-btn" id="correlation"><i data-icon="grid"></i>关联图</button>
       <button class="text-btn" id="compare" title="选择外部数值 TIFF 进行逐像素比较"><i data-icon="compare"></i>参考图对照</button>
       <button class="text-btn" id="view-range" title="用原生像素输入 X/Y 显示范围"><i data-icon="area"></i>显示范围</button>
       <div class="toolbar-divider"></div>
@@ -159,6 +214,17 @@
       </div>
     </div>
     <div id="compare-status" class="compare-line" hidden><span></span><button class="text-btn" id="clear-reference">清除对照</button></div>
+    <div id="candidate-controls" hidden>
+      <div class="mark-tools">
+        <button type="button" id="mark-poor" aria-pressed="false" title="用单色标出拟合不良点，保留原来的数值和直方图">标出拟合不良点</button>
+        <input type="color" id="bad-color" value="#ff2d87" aria-label="拟合不良点的标记颜色" title="选择标记色">
+      </div>
+      <label title="仅切换已保存的地图结果，候选不计为有效，不重新拟合">
+        <input id="include-candidates" type="checkbox">包含有限候选
+      </label>
+      <span id="candidate-policy"></span>
+      <span id="candidate-counts" role="status"></span>
+    </div>
     <div class="plots">
       <div class="maps">
         <section class="panel map-panel selected" data-slot="0">
@@ -188,12 +254,14 @@
         <section class="panel decay">
           <div class="panel-head">
             <h2>衰减曲线</h2><span class="unit muted" id="trace-desc">TRPL</span>
-            <button class="text-btn" id="trace-expand" title="放大查看原生道、均值及局部细节"><i data-icon="area"></i><span id="trace-density">放大</span></button>
+            <button class="text-btn" id="trace-expand" title="放大，选择显示分组、单位和残差"><i data-icon="area"></i><span id="trace-density">放大</span></button>
             <div class="trace-actions" id="trace-actions" hidden>
               <button class="text-btn trace-undo" title="撤销上一次曲线编辑（Ctrl + Z）">撤销</button>
               <button class="text-btn trace-auto" title="恢复逐点自动估计背景，不改变拟合区间">自动 B</button>
             </div>
-            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div><span class="legend" title="蓝点为实测，橙线为衰减信号加背景。绿线 B 表示当前空间范围内每完整组的背景；短末组单独标记。"><i class="dot"></i><span id="trace-count-unit">计数</span><i class="line"></i>总拟合<i class="base"></i>背景 B</span>
+            <div class="grow"></div><div class="seg tiny" id="trace-source" role="group" aria-label="曲线来源"><button class="active" data-value="live" title="用当前设置即时拟合">即时</button><button data-value="map" title="恢复全图已保存的该像素曲线，不重新拟合">整图</button></div>
+            <span class="legend" title="蓝点为实测，橙线为信号与背景之和。"><i class="dot"></i><span id="trace-count-unit">计数</span><i class="line"></i>总模型</span>
+            <label class="trace-b" title="仅切换工作台的背景虚线、标记与拖柄，模型仍包含背景"><input id="show-background" type="checkbox" checked>显示背景线</label>
             <div class="seg tiny" id="yscale" role="group" aria-label="纵轴标度"><button data-value="log" class="active">对数</button><button data-value="linear">线性</button></div>
           </div>
           <div class="chart-stage"><canvas id="trace" tabindex="0" aria-label="荧光衰减曲线和残差，蓝线左右调区间，绿线上下调背景，Δ 零线调残差图高度"></canvas></div>
@@ -211,6 +279,23 @@
           <div id="hist-stats" class="hist-stats"></div>
         </section>
       </div>
+      <section class="panel" id="parameter-panel" aria-label="分量参数">
+        <div class="parameter-head">
+          <h2>拟合结果</h2><span id="result-engine"></span><span id="parameter-state" role="status"></span>
+          <div class="grow"></div>
+          <button id="seed-clear" class="text-btn" title="所有分量恢复自动初值并解除固定">自动初值</button>
+          <button id="seed-point" class="text-btn" title="用当前结果的完整精度填入各项初值，保留 Fix">用本点作初值</button>
+          <button type="button" id="seed-toggle" class="text-btn" aria-controls="parameter-table" aria-expanded="false">初值与 Fix <i data-icon="down"></i></button>
+        </div>
+        <table id="parameter-table">
+          <colgroup><col class="index-col"><col><col class="seed-col"><col class="fix-col"><col><col class="seed-col"><col class="fix-col"><col><col><col class="component-issue"></colgroup>
+          <thead><tr><th>分量</th><th>Tau / ns</th><th>τ 初值</th><th>Fix</th>
+            <th title="当前实际空间支持内，T₁ 首个原生道的拟合振幅，单位为计数">Amplitude</th><th>A 初值</th><th>Fix</th>
+            <th title="强度贡献占比 A·τ / Σ(A·τ)">Fraction</th><th title="振幅占比 A / ΣA">Alpha</th>
+            <th class="component-issue">异常分量标记</th></tr></thead>
+          <tbody id="parameter-rows"></tbody>
+        </table>
+      </section>
     </div>
   </div>
 </main>

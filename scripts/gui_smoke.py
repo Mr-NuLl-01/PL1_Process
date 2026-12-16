@@ -46,6 +46,35 @@ def wait_run(page, denominator, timeout=60000):
     )
 
 
+def legacy_setup(page, *, order=1, follow=True):
+    """Select the old synthetic scenario via the current desktop controls.
+
+    WLS, strict orders and the common ns gate are tested separately by
+    gui_workbench_v28.py. Never substitute a server call for the UI here.
+    """
+    page.click('#units [data-value="bin"]')
+    page.click("#experiment-menu")
+    page.click("#protocol-open")
+    page.select_option("#p-loss", "poisson")
+    page.select_option("#p-order", str(order))
+    if follow:
+        page.select_option("#p-gate", "local_after")
+    if order > 1:
+        page.check("#p-bic")
+    with page.expect_response("**/api/point") as response:
+        page.click("#p-use")
+    trace = response.value.json()
+    assert response.value.ok and trace["settings"]["loss"] == "poisson", trace.get("error")
+    page.wait_for_selector("#dialog", state="hidden")
+    page.evaluate("() => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
+    return trace
+
+
+def diagnostics(page):
+    page.click("#experiment-menu")
+    page.click("#exp-diagnostics")
+
+
 def download(page, temp, kind, slot=None):
     page.click("#export")
     if slot is not None:
@@ -90,7 +119,8 @@ def exercise(page, temp, screens):
     page.keyboard.up("Shift")
     assert "×" in page.inner_text("#area-text")
     page.wait_for_function("() => document.querySelector('#trace-desc').textContent.includes('选区')")
-    page.keyboard.press("Escape")
+    with page.expect_response("**/api/point"):
+        page.keyboard.press("Escape")
     page.wait_for_function("() => document.querySelector('#area-text').hidden")
     assert roi_response.value.ok
     page.click('#units [data-value="ns"]')
@@ -162,10 +192,12 @@ def exercise(page, temp, screens):
         page.select_option("#channel", "1")
     wait_run(page, "/5,120")
     assert page.input_value("#channel") == "1"
+    legacy_setup(page, order=2)
     assert page.inner_text("#components .active") == "双指数"
     view("04-dual", 1440, 900)
     page.select_option("#rebin", "2")
     page.select_option("#radius", "1")
+    page.click("#gate-policy")
     page.click("#peak")
     page.click("#fit-map")
     page.wait_for_selector("#cancel", state="visible")
@@ -466,6 +498,8 @@ def exercise_v21(page, temp, screens):
         page.click("#choose")
     choice.value.set_files([raw,raw.with_suffix(".set")])
     wait_run(page, "/192")
+    legacy_setup(page)
+    page.click("#gate-policy")
     assert page.input_value("#gate-mode")=="local_after"
     assert page.input_value("#rebin")=="4" and page.input_value("#start")=="146"
     assert "159" in page.inner_text("#trace-desc")
@@ -479,8 +513,14 @@ def exercise_v21(page, temp, screens):
         assert page.evaluate("()=>document.documentElement.scrollWidth<=innerWidth")
     shot("10-res256",1280,720)
     for rebin, name, size in [("2","11-res512",(1366,768)),("1","12-res1024",(1500,950))]:
-        with page.expect_response("**/api/point") as reply:
+        # Res now locks the displayed physical window. Opt back into peak
+        # following to re-exercise the previous native-bin gate policy.
+        before = int(page.input_value("#start"))
+        with page.expect_response("**/api/point") as held:
             page.select_option("#rebin",rebin)
+        assert held.value.json()["settings"]["start"] == before
+        with page.expect_response("**/api/point") as reply:
+            page.click("#peak")
         trace = reply.value.json()
         assert trace["settings"]["start"]==142+int(rebin)
         assert trace["values"]["valid"] and .08<trace["values"]["background"]<.18
@@ -549,7 +589,7 @@ def exercise_v21(page, temp, screens):
     dark = resp.value.json()
     assert dark["settings"]["stop"]==896
     assert dark["background_check"]["reference"]["zeros"]>70
-    page.click("#details")
+    diagnostics(page)
     assert "参考暗窗" in page.inner_text("#bg-diagnostics")
     shot("15-background-check",1500,950)
     page.click("#d-close")
@@ -569,6 +609,7 @@ def exercise_v21(page, temp, screens):
     assert abs(roi["background_check"]["per_pixel"]-.122)<1e-10
     shot("16-region",1500,950)
     page.keyboard.press("Escape")
+    page.click("#advanced summary")
     page.click("#cuda-guide")
     assert "install_cuda12.cmd" in page.inner_text("#d-body")
     shot("17-cuda-help",1366,768)

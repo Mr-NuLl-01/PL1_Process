@@ -10,6 +10,12 @@ export const num = (x, digits = 4) => {
 };
 export const int = value => Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
 const categories = new Map([['status',11],['requested_status',11],['status_1',11],['status_2',11],['valid',1],['used_components',3]]);
+categories.set('converged',1);
+categories.set('evaluation_only',1);
+categories.set('candidate_mask',1);
+categories.set('candidate_included',1);
+categories.set('last_iteration_mask',1);
+categories.set('reliability',2);
 export const isCategory = key => categories.has(key);
 const fonts = '"Cascadia Mono",Consolas,"Noto Sans Mono",monospace';
 const muted = '#63728b', grid = '#e9eef5', axis = '#c7d0de', ink = '#304059';
@@ -45,10 +51,10 @@ export function decodeMap(payload) {
   const bytes = new Uint8Array(str.length);
   for (let i=0;i<str.length;i++) bytes[i] = str.charCodeAt(i);
   payload.data = new Float64Array(bytes.buffer);
-  if(payload.order_bits){
-    const bits=atob(payload.order_bits);
-    payload.order_bits=new Uint8Array(bits.length);
-    for(let i=0;i<bits.length;i++)payload.order_bits[i]=bits.charCodeAt(i);
+  for(const key of ['order_bits','candidate_mask','last_iteration_mask'])if(payload[key]){
+    const bits=atob(payload[key]);
+    payload[key]=new Uint8Array(bits.length);
+    for(let i=0;i<bits.length;i++)payload[key][i]=bits.charCodeAt(i);
   }
   return payload;
 }
@@ -75,11 +81,24 @@ function rgb(color) {return 'rgb('+color.join(',')+')';}
 export function gradient(colors) {
   return 'linear-gradient(to right,'+colors.filter((_,i)=>i%15===0).map(rgb).join(',')+')';
 }
+export function paletteLut(cmap,palettes){
+  const reverse=cmap.startsWith('reverse:'), key=reverse?cmap.slice(8):cmap;
+  let lut=Object.hasOwn(palettes,key)?palettes[key].rgb:null;
+  if(/^custom:[a-f\d]{6}(?:,[a-f\d]{6}){1,11}$/i.test(key)){
+    const stops=key.slice(7).split(',').map(hex=>[0,2,4].map(i=>parseInt(hex.slice(i,i+2),16)));
+    lut=Array.from({length:256},(_,i)=>{
+      const pos=i*(stops.length-1)/255,j=Math.min(Math.floor(pos),stops.length-2);
+      return stops[j].map((v,k)=>Math.round(v+(stops[j+1][k]-v)*(pos-j)));
+    });
+  }
+  if(!lut)throw new Error('色板无效，请选择已有色板或 2–12 个十六进制颜色。');
+  return reverse?[...lut].reverse():lut;
+}
 export function applyStyle(m, style, palettes) {
   const [h,w]=m.shape, cmap=style?.cmap || m.palette, mode=style?.mode || 'auto';
   const [lo,hi]=mode==='manual' ? [style.vmin,style.vmax] : autoRange(m,mode);
   m.view={cmap,mode,vmin:lo,vmax:hi,normalized:m.normalized};
-  m.lut=palettes[cmap].rgb;
+  m.lut=paletteLut(cmap,palettes);
   const bitmap=document.createElement('canvas');
   bitmap.width=w; bitmap.height=h;
   const c=bitmap.getContext('2d'), pixels=c.createImageData(w,h);
@@ -89,7 +108,7 @@ export function applyStyle(m, style, palettes) {
     if(!Number.isFinite(v)) {
       // A valid lower-order fit has no term here. Cream denotes absence
       // in this view only; failed fits retain the checkerboard underneath.
-      if(m.order_bits&&(m.order_bits[i]&3)){
+      if(!m.candidate_mask?.[i]&&m.order_bits&&(m.order_bits[i]&3)){
         pixels.data.set([255,242,212,255],k);omitted++;
       }
       continue;
@@ -107,6 +126,31 @@ function tickIndices(start, n, plotPixels, target) {
   const values=[];
   for(let i=0;i<count;i++) values.push(start+Math.round(i*(n-1)/Math.max(1,count-1)));
   return values;
+}
+
+export function markableMap(m,ws) {
+  const key=m.key.replace(/^delta__/,'');
+  return !!ws.fit?.metrics?.includes(key) && !isCategory(key) && key!=='warning_flags';
+}
+
+// Paint a separate, pixel-aligned overlay. Its mask can include rejected
+// candidates omitted from the numerical map and is independent of the LUT.
+function candidateOverlay(m, state) {
+  if (!state.markPoor || !m.candidate_mask || !markableMap(m,state.ws)) return null;
+  const color=/^#[0-9a-f]{6}$/i.test(state.badColor) ? state.badColor : '#ff2d87';
+  if (m.overlay?.color===color && m.overlay.mask===m.candidate_mask) return m.overlay.canvas;
+  const [h,w]=m.shape;
+  const canvas=document.createElement('canvas');
+  canvas.width=w; canvas.height=h;
+  const ctx=canvas.getContext('2d'), image=ctx.createImageData(w,h);
+  const rgba=[1,3,5].map(i=>parseInt(color.slice(i,i+2),16));
+  rgba.push(255);
+  for(let i=0;i<m.candidate_mask.length;i++){
+    if(m.candidate_mask[i]) image.data.set(rgba,4*i);
+  }
+  ctx.putImageData(image,0,0);
+  m.overlay={canvas,mask:m.candidate_mask,color};
+  return canvas;
 }
 
 export function drawMap(canvas, m, state, clipROI=null) {
@@ -136,10 +180,12 @@ export function drawMap(canvas, m, state, clipROI=null) {
   }
   c.imageSmoothingEnabled=false;
   c.drawImage(m.bitmap,sx,sy,countX,countY,left,top,pw,ph);
+  const overlay=candidateOverlay(m,state);
+  if (overlay) c.drawImage(overlay,sx,sy,countX,countY,left,top,pw,ph);
   const box=clipROI||roi;
   const r=state.radius||0;
   if(box || r) {
-    const [x0,y0,x1,y1]=box||[x-r,y-r,x+r,y+r];
+    const [x0,y0,x1,y1]=box||[Math.max(0,x-r),Math.max(0,y-r),Math.min(nx-1,x+r),Math.min(ny-1,y+r)];
     const xL=mx(x0)-xp/2, yT=my(y0)-yp/2;
     const rw=(x1-x0+1)*xp, rh=(y1-y0+1)*yp;
     if(box){
@@ -188,7 +234,9 @@ export function drawMap(canvas, m, state, clipROI=null) {
       const y0=top+(hi-i)*step;
       c.fillStyle=rgb(m.lut[colorIndex(i,lo,hi)]);
       c.fillRect(cbX,y0,cbW,Math.max(1,step-1));
-      txt(c,i,cbX+cbW+6,y0+step/2);
+      const label=m.key==='reliability'?['无效','复核','未警示'][i]:
+        m.key==='converged'?['未收敛','已收敛'][i]:null;
+      txt(c,label==null?i:`${i} ${label}`,cbX+cbW+6,y0+step/2);
     }
   } else {
     for(let i=0;i<256;i++) {
@@ -227,47 +275,79 @@ function niceTop(v) {
   const base=10**Math.floor(Math.log10(v));
   return Math.ceil(v*2/base)*base/2;
 }
-// Pure view transform. A displayed block contains complete groups of equal
-// width from one region only. A short final group is never pooled with a
-// full one. The fit snapshot, exported counts and residuals stay untouched.
+// A rejected, finite solution is displayed only on explicit authorization
+// by the solver. A boundary/degeneracy code alone is never a reconstruction.
+export function candidateOf(trace){
+  const v=trace?.values,c=trace?.candidate;
+  return v&&!v.valid&&c?.available&&[4,5].includes(v.status)?c:null;
+}
+export const hasModel=trace=>!!(trace?.values.valid||candidateOf(trace));
+
+// Anchor observations at ADC zero, independent of gate, dark interval and
+// viewport. Only the explicit fit-audit view follows the solver's groups.
+// Integrate predictions over precisely the measured support or omit them.
 export function traceDisplay(trace, active, width, view={}) {
   const cfg=trace.settings, n=trace.raw.length;
   const from=view.from??0, to=view.to??n;
-  const mode=view.mode||'auto', native=mode==='native';
-  const unit=native?1:cfg.rebin, density=(to-from)/unit;
-  const dense=density>Math.min(256,Math.max(96,width/2));
+  const mode=view.mode||'auto', audit=mode==='fit';
+  const unit=mode==='native'?1:audit?cfg.rebin:view.grid??cfg.rebin;
+  const native=unit===1, rate=view.rate===true, density=(to-from)/unit;
+  const dense=density>Math.min(220,Math.max(96,width/2));
   const target=clamp(Math.floor(width/7),36,100);
   const block=mode==='auto'&&dense ? 2**Math.ceil(Math.log2(density/target)) :
     mode==='mean4'?4:mode==='mean16'?16:1;
   const [lo,hi]=active||[0,n];
-  const regions=[lo,hi,cfg.start,cfg.stop,cfg.background_start,cfg.background_stop]
-    .filter(Number.isInteger).sort((a,b)=>a-b);
-  const groups=[], bins=[];
+  const regions=audit?[lo,cfg.start,cfg.stop,hi]:[lo,hi];
+  const groups=[], bins=[], stems=[];
+  const modelAvailable=hasModel(trace);
+  const sum=(a,i,stop)=>{
+    let total=0;
+    for(let k=i;k<stop;k++){
+      if(!Number.isFinite(a[k]))return null;
+      total+=a[k];
+    }
+    return total;
+  };
+  const convert=(v,u)=>!Number.isFinite(v)?null:rate?v/u:v;
+  const kind=view.residual||'raw';
+  const residuals=modelAvailable?(trace.residuals?.[kind]??(kind==='raw'?trace.residual:[])):[];
+  for(let j=0;j<residuals.length;j++){
+    const i=cfg.start+j*cfg.rebin, stop=Math.min(i+cfg.rebin,cfg.stop), x=(i+stop-1)/2;
+    if(x<from||x>=to||!Number.isFinite(residuals[j]))continue;
+    stems.push({i,stop,x,residual:kind==='raw'?convert(residuals[j],stop-i):residuals[j]});
+  }
   for(let j=1;j<regions.length;j++){
     const a=regions[j-1],b=regions[j];
     if(b<=a||b<=from||a>=to)continue;
-    const fit=a>=cfg.start&&b<=cfg.stop;
-    const dark=cfg.background_start!=null&&a>=cfg.background_start&&b<=cfg.background_stop;
-    const role=fit?'fit':dark?'dark':'outside';
     let group=null;
-    for(let i=a;i<b;i+=unit){
-      const stop=Math.min(b,i+unit), u=stop-i, x=(i+stop-1)/2;
-      if(x<from||x>=to)continue;
-      let y=0,mu=null,parts=[];
-      if(fit&&!native){
+    const anchor=audit?cfg.start:0;
+    for(let left=anchor+Math.floor((a-anchor)/unit)*unit;left<b;left+=unit){
+      const i=Math.max(a,left), stop=Math.min(b,left+unit), u=stop-i, x=(i+stop-1)/2;
+      if(stop<=from||i>=to)continue;
+      const fit=i>=cfg.start&&stop<=cfg.stop;
+      const dark=cfg.background_start!=null&&i>=cfg.background_start&&stop<=cfg.background_stop;
+      const role=fit?'fit':dark?'dark':'outside';
+      let y=sum(trace.raw,i,stop),mu=null,parts=[];
+      if(fit&&audit&&modelAvailable){
         const id=(i-cfg.start)/unit;
-        y=trace.obs[id];mu=trace.model[id];parts=trace.components.map(v=>v[id]);
-      }else{
-        for(let k=i;k<stop;k++)y+=trace.raw[k];
-        if(fit){mu=trace.native_model[i];parts=trace.native_components.map(v=>v[i]);}
+        mu=trace.model[id];parts=trace.components.map(v=>v[id]);
+      }else if(fit&&modelAvailable){
+        mu=sum(trace.native_model,i,stop);
+        parts=trace.native_components.map(v=>sum(v,i,stop));
       }
-      const bg=(fit||dark)&&trace.values.valid?trace.values.background*u:null;
-      bins.push({i,stop,x,y,role});
-      if(!group||group.size===block||group.u!==u){
-        group={i,stop,u,role,size:0,y:0,mu,bg,parts,zeros:0};
+      y=convert(y,u);mu=convert(mu,u);parts=parts.map(v=>convert(v,u));
+      const bg=(fit||dark)&&modelAvailable?convert(trace.values.background*u,u):null;
+      const bin={i,stop,x,y,u,role,mu,bg,parts};
+      bins.push(bin);
+      const bucket=Math.floor((left-anchor)/(unit*block));
+      if(!group||group.bucket!==bucket||group.u!==u){
+        group={i,stop,u,role,size:0,y:0,mu,bg,parts:[...parts],zeros:0,bucket};
         groups.push(group);
-      }
-      if(group.size&&mu!==null){
+      }else if(group.role!==role){
+        // A display mean spanning a gate remains fixed. It has no model
+        // comparison since some observations lie outside the fitted span.
+        group.role='mixed';group.mu=group.bg=null;group.parts=[];
+      }else if(mu!==null&&group.mu!==null){
         group.mu+=mu;
         parts.forEach((part,p)=>{if(part!=null)group.parts[p]+=part;});
       }
@@ -282,7 +362,7 @@ export function traceDisplay(trace, active, width, view={}) {
       g.residual=g.y-g.mu;
     }
   }
-  return {groups,bins,from,to,block,unit,native};
+  return {groups,bins,stems,from,to,block,unit,native,rate,kind,audit};
 }
 
 // B is per native time channel over the selected spatial support, whereas
@@ -291,7 +371,7 @@ export function traceDisplay(trace, active, width, view={}) {
 const baseColor='#008477';
 function backgroundRate(trace,pixels) {
   if(trace.total===0||!(pixels>0))return null;
-  if(trace.values.valid)return trace.values.background;
+  if(hasModel(trace))return trace.values.background;
   // A bad fit has no estimated rate. An explicit constraint remains editable.
   return trace.settings.background==null?null:trace.settings.background*pixels;
 }
@@ -321,9 +401,9 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   const {dt,n}=state.ws,logarithmic=(view.scale||state.yscale)==='log';
   const cfg=trace.settings;
   const editable=state.traceSource!=='map'&&trace.source!=='map'&&!state.job;
-  const l=w>800?61:54,r=w-45,top=11,bottom=h-21;
-  const series=traceDisplay(trace,state.ws.meta?.active_bins,r-l,view);
-  const {groups,bins,from,to,block,unit}=series;
+  const l=w>800?61:54,r=w-45,top=17,bottom=h-21;
+  const series=traceDisplay(trace,state.ws.meta?.active_bins,r-l,{...state.traceView,...view});
+  const {groups,bins,stems,from,to,block,unit,rate}=series;
   const domain=to-from,duration=domain*dt,scale=(r-l)/domain;
   const xf=i=>l+(i-from)*scale;
   const dense=block>1,band=logarithmic||dense;
@@ -334,19 +414,21 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   const maxSplit=bottom-gap-Math.min(28,room*.30);
   const split=clamp(Math.round(top+room*(view.splitRatio??state.traceSplit??.69)),minSplit,maxSplit);
   const rt=split+gap,residualY=(bottom+rt)/2,zeroY=logarithmic?split+gap/2:split;
-  const fitGroups=groups.filter(g=>g.role==='fit');
   const pixels=trace.background_check.pixels;
-  const b=backgroundRate(trace,pixels),full=b==null?null:b*unit;
-  const peak=Math.max(maxFinite(groups.map(g=>g.y)),maxFinite(groups.map(g=>g.mu)),full||0,1.e-9);
+  const exposure=rate?1:unit;
+  const b=backgroundRate(trace,pixels),full=b==null?null:b*exposure;
+  const measuredPeak=maxFinite(bins.map(g=>g.y));
+  const peak=Math.max(measuredPeak,maxFinite(bins.map(g=>g.mu)),full||0,1.e-9);
   const maximum=logarithmic?Math.ceil(Math.log10(Math.max(1,peak))*2)/2+.15:niceTop((peak<1.e-8?1:peak)*1.06);
   // Include every positive model prediction and all short-group points.
   // Do not extend, clamp, floor or flatten an exponential on the log axis.
   let least=full>0?Math.max(.02,full*.2):.02;
   if(logarithmic){
     if(full>0)least=Math.min(least,full);
-    for(const g of groups){
+    for(const g of bins){
       for(const v of [g.y,g.mu,g.bg])if(v>0&&v<least)least=v;
     }
+    if(dense)for(const g of groups)if(g.y>0&&g.y<least)least=g.y;
   }
   const minimum=logarithmic?Math.floor(Math.log10(least)-.1):0;
   const yf=v=>split-((logarithmic?Math.log10(v):v)-minimum)/(maximum-minimum)*(split-top);
@@ -361,6 +443,7 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   if(cfg.background_start!=null)shade(cfg.background_start,cfg.background_stop,'#dcf5ef');
   const [a,z]=state.ws.meta?.active_bins||[0,n];
   shade(0,a,'#e8ecf4');shade(z,n,'#e8ecf4');
+  yLabel(rate||unit===1?'计数/道':'计数/组',6);
   const tickSpace=Math.max(1,Math.floor((split-top)/18));
   const yticks=[];
   if(logarithmic){
@@ -394,7 +477,8 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   }
   txt(c,'ns',w-5,bottom+13,'right');
   line(c,l,split,r,split,axis);line(c,l,top,l,split,axis);
-  line(c,l,residualY,r,residualY,axis);txt(c,'Δ',l-9,residualY,'right');
+  const delta={raw:rate?'Δ/bin':'Δ',pearson:'Pear.',deviance:'Dev.',device:'WLS'};
+  line(c,l,residualY,r,residualY,axis);txt(c,delta[series.kind],l-9,residualY,'right');
   const tone=role=>role==='fit'?measurement:role==='dark'?'#078777':'#99a8c0';
   if(band){
     // These marks come from the unaveraged groups, even for a block view.
@@ -409,15 +493,16 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
     c.restore();
   }
   c.save();c.beginPath();c.rect(l-1,top-2,r-l+2,split-top+4);c.clip();
-  // Measured samples are points or horizontal block marks, never joined.
-  for(const g of groups){
+  // Always draw *all* unsmoothed observations, including isolated maxima.
+  // A short stroke marks the mean only as an additional density cue.
+  for(const g of bins){
     if(logarithmic&&g.y===0)continue;
-    const x=xf(g.x),y=yf(g.y),color=tone(g.role);
-    if(g.size>1){
-      const hw=clamp((g.stop-g.i)*scale*.39,1.2,22);
-      line(c,x-hw,y,x+hw,y,color,1.6);
-    }
-    circle(c,x,y,clamp(scale*(g.stop-g.i)*.44,.9,dense?1.85:2.5),color);
+    circle(c,xf(g.x),yf(g.y),clamp(scale*g.u*.44,1.05,dense?1.55:2.5),tone(g.role));
+  }
+  if(dense)for(const g of groups){
+    if(g.size<2||(logarithmic&&g.y===0))continue;
+    const x=xf(g.x),y=yf(g.y),hw=clamp((g.stop-g.i)*scale*.39,1.2,22);
+    line(c,x-hw,y,x+hw,y,'#183575',1.4);
   }
   function seriesLine(color,stroke,component=-1,dash=[]){
     // Never connect a short terminal group to a full one: those two
@@ -429,7 +514,7 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
       else if(last)circle(c,last.x,last.y,stroke+.3,color);
       last=null;length=0;
     }
-    for(const g of groups){
+    for(const g of bins){
       const v=component>=0?g.parts[component]:g.mu;
       if(!Number.isFinite(v)||(logarithmic&&v<=0)){flush();continue;}
       const x=xf(g.x),y=yf(v);
@@ -446,7 +531,7 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   // fit until the point has actually been refitted.
   const changing=view.previewB!=null||dragWindow;
   if(changing)c.globalAlpha=.35;
-  const used=trace.values.used_components??trace.components.length;
+  const used=candidateOf(trace)?.components??trace.values.used_components??trace.components.length;
   if(used>1)
     ['#397a91','#8458ba','#ae7285'].slice(0,used)
       .forEach((color,i)=>seriesLine(color,1.15,i,[3,3]));
@@ -456,11 +541,18 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
   // B is a rate. The movable horizontal guide is always for one complete
   // displayed unit; isolated circles show any shorter actual exposures.
   const startX=clamp(xf(a),l,r),endX=clamp(xf(z),l,r);
-  let baseline=null;
+  // Keep the background in the model, coordinate limits and readout even
+  // when its guide is hidden. A hidden guide has no hit-test geometry.
+  const showBackground=(view.showBackground??state.traceView?.showBackground)!==false;
+  let baseline=null,background=null;
   if(full!=null&&Number.isFinite(full)&&startX<endX){
     const value=view.previewB??full;
     const y=value===0?zeroY:yf(value);
-    baseline={y,value,perPixel:value/unit/pixels,pixels,startX,endX};
+    background={y,value,perPixel:value/exposure/pixels,pixels,startX,endX,exposure};
+  }
+  if(showBackground&&background){
+    baseline=background;
+    const {y,value}=background;
     const guide=(x,x2,alpha)=>{
       if(x2<=x)return;
       c.globalAlpha=alpha;
@@ -475,11 +567,11 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
     traceHandle(c,r+5,y,value===0?'B=0':'B',baseColor,editable,view.previewB!=null);
   }
   let range=0;
-  for(const g of fitGroups)if(Number.isFinite(g.residual))range=Math.max(range,Math.abs(g.residual));
+  for(const g of stems)range=Math.max(range,Math.abs(g.residual));
   const rf=v=>residualY-v/(range||1)*(bottom-rt)*.44;
   // Stems encode measured residuals without implying between-bin data.
   c.save();c.globalAlpha=changing ? .28 : dense ? .94 : .72;
-  for(const g of fitGroups)if(Number.isFinite(g.residual)){
+  for(const g of stems){
     const x=xf(g.x),y=rf(g.residual);
     const sw=clamp((g.stop-g.i)*scale*.53,.6,dense?4:2);
     line(c,x,residualY,x,y,g.residual<0?'#9873b8':residual,sw);
@@ -489,6 +581,12 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
     yLabel(num(range,2),rt);yLabel('−'+num(range,2),bottom);
   }
   traceHandle(c,r+5,residualY,'Δ','#697d9d',true,view.splitRatio!=null);
+  if(view.marker!=null&&view.marker>=from&&view.marker<to){
+    const x=xf(view.marker);
+    c.save();c.setLineDash([2,4]);line(c,x,top,x,split,'#923cb2',1.4);c.restore();
+    c.beginPath();c.moveTo(x-4,top-6);c.lineTo(x+4,top-6);c.lineTo(x,top+1);
+    c.fillStyle='#923cb2';c.fill();
+  }
   for(const x of [left,right]) {
     if(x<l||x>r)continue;
     c.save();c.globalAlpha=dragWindow?1:.72;line(c,x,top,x,bottom,'#ffffff',3.5);
@@ -501,17 +599,22 @@ export function drawTrace(canvas,state,dragWindow=null,view={}) {
       c.closePath();c.fill();
     }
   }
+  // A gate stroke may be wider than several ADC samples. Make maxima
+  // readable even when the selected gate passes directly through them.
+  if(measuredPeak>0)for(const g of bins){
+    if(g.y===measuredPeak&&g.x>=from&&g.x<to)circle(c,xf(g.x),yf(g.y),2.2,measurement);
+  }
   if(!changing&&unit>1){
-    for(const g of groups)if(g.u!==unit){
+    for(const g of bins)if(g.u!==unit){
       if(g.mu>0)circle(c,xf(g.x),yf(g.mu),2.3,model);
-      if(g.bg>0){
+      if(showBackground&&g.bg>0){
         c.beginPath();c.arc(xf(g.x),yf(g.bg),3.2,0,2*Math.PI);
         c.strokeStyle=baseColor;c.lineWidth=1.25;c.stroke();
       }
     }
   }
   return {l,r,top,bottom,left,right,minimum,maximum,split,room,minSplit,maxSplit,
-    residualY,baseline,logarithmic,editable,...series};
+    residualY,baseline,background,logarithmic,editable,...series};
 }
 
 export function drawHistogram(canvas,m,hist=null) {

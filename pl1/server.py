@@ -7,6 +7,7 @@ All commands require the session nonce and an exact local Host header.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +24,9 @@ import webbrowser
 from .workspace import Workspace, Outdated
 
 _STATIC = Path(__file__).resolve().parent / "static"
-_PUBLIC = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
+_PUBLIC = {"/engines.js": "engines.js", "/engines.css": "engines.css",
+           "/workbench.js": "workbench.js", "/paper.js": "paper.js", "/paper.css": "paper.css",
+           "/studio.js": "studio.js", "/studio.css": "studio.css", "/": "index.html", "/app.js": "app.js", "/style.css": "style.css",
            "/protocol.js": "protocol.js", "/protocol.css": "protocol.css",
            "/plots.js": "plots.js", "/mark.svg": "mark.svg", "/ffs.js": "ffs.js",
            "/phasor.js": "phasor.js", "/phasor.css": "phasor.css",
@@ -55,7 +58,20 @@ class Bridge(ThreadingHTTPServer):
     request_queue_size = 32
 
     def __init__(self, work, port=0, idle=None):
-        super().__init__(("127.0.0.1", port), Handler)
+        # Some Windows installations allocate low ephemeral ports that
+        # browsers reject before making a request (observed on port 6566).
+        # Bind directly, without a separate check-then-bind race.
+        if port:
+            super().__init__(("127.0.0.1", port), Handler)
+        else:
+            for attempt in range(16):
+                try:
+                    super().__init__(("127.0.0.1", 49152+secrets.randbelow(16384)), Handler)
+                    break
+                except OSError as exc:
+                    if (exc.errno not in (errno.EADDRINUSE, errno.EACCES) and
+                            getattr(exc, "winerror", None) not in (10048, 10013)) or attempt == 15:
+                        raise
         self.host = "127.0.0.1:" + str(self.server_port)
         self.secret = secrets.token_urlsafe(32)
         self.url = f"http://{self.host}/#{self.secret}"
@@ -233,15 +249,22 @@ class Handler(BaseHTTPRequestHandler):
             "/api/histogram": lambda: work.histogram(body),
             "/api/phasor": lambda: work.phasor(body),
             "/api/phasor-defaults": lambda: work.phasor_defaults(body),
+            "/api/studio": lambda: work.studio(body),
             "/api/protocol": lambda: work.protocol(body),
+            "/api/engines": lambda: work.engines(body),
+            "/api/dual": lambda: work.dual(body),
             "/api/point": lambda: work.point(body),
             "/api/run": lambda: work.launch(body),
+            "/api/candidates": lambda: work.candidates(body),
             "/api/progress": lambda: work.progress(body),
             "/api/cancel": lambda: work.progress(body, cancel=True),
             "/api/experimental": lambda: work.experimental(body),
             "/api/clear-reference": lambda: work.compare(body),
             "/api/ping": lambda: {"alive": True},
         }
+        if self.path == "/api/dual-export":
+            with tempfile.TemporaryDirectory(prefix="dual-", dir=work.temp) as temp:
+                return self._file(work.dual_export(body,Path(temp)))
         if self.path == "/api/export":
             with tempfile.TemporaryDirectory(prefix="export-", dir=work.temp) as temp:
                 return self._file(work.export(body, Path(temp)))

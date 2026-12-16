@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="PL1 Process 2.3.0 离线使用手册：多帧与设备 TXT、单光子计数、寿命拟合、数值 TIFF、图件、相量与荧光波动。">
+<meta name="description" content="PL1 Process 2.9.0 离线使用手册：多帧与设备 TXT、单光子计数、寿命拟合、数值 TIFF、图件、相量与荧光波动。">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
-<title>PL1 Process 2.3 · 使用手册</title>
+<title>PL1 Process 2.9 · 使用手册</title>
 <style>
 :root{color-scheme:light;--paper:#fff;--bg:#f3f6fb;--wash:#eef1fa;--ink:#142443;--second:#3f526f;--muted:#556685;--rule:#d8e3f1;--accent:#3b4bc1;--contrast:#fff;--teal:#137266;--mint:#eaf7f3;--ochre:#80511b;--warm:#fff4e1;--pre:#eef3f9;--navh:68px;--sans:"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;--mono:"Cascadia Mono",Consolas,"SFMono-Regular",monospace}
 html[data-theme=dark]{color-scheme:dark;--paper:#1a263f;--bg:#111b31;--wash:#253352;--ink:#eff4ff;--second:#d6e0f0;--muted:#b1c2dd;--rule:#354865;--accent:#a7b7ff;--contrast:#132038;--teal:#a2e5d5;--mint:#203c42;--ochre:#ffd09a;--warm:#413425;--pre:#131f35}
@@ -33,7 +33,7 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
 <a class="skip" href="#manual">跳到手册正文</a>
 <header class="mast"><div class="mast-row">
   <a class="brand" href="#top" aria-label="PL1 Process，返回开头"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="12" fill="#282c60"/><path d="M7 29h7l6-19 7 27 5-15 3 7h6" fill="none" stroke="#99f3dd" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="34" cy="13" r="4" fill="#fecc83"/></svg>PL1 Process</a>
-  <span class="ver">2.3.0</span><span class="mast-label">本机光子成像工作台</span>
+  <span class="ver">2.9.0</span><span class="mast-label">本机光子成像工作台</span>
   <div class="tools"><button type="button" id="theme" class="tool" hidden aria-pressed="false">深色</button><button type="button" id="print" class="tool" hidden>打印 / PDF</button></div>
 </div></header>
 <div class="layout">
@@ -42,10 +42,14 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
   <div class="search" id="search-tools" hidden><label for="query">查找章节或操作</label><input id="query" type="search" autocomplete="off" placeholder="例如：Res、标尺、CUDA"><ul id="search-results" aria-live="polite" hidden></ul></div>
   <nav aria-label="手册目录">
     <a href="#start"><span>01</span> 先跑一遍</a>
+    <a href="#engines"><span>01a</span> 选择拟合引擎</a>
+    <a href="#desktop28"><span>01b</span> 参数表与科研绘图</a>
+    <a href="#candidates"><span>01c</span> 异常候选与背景线</a>
     <a href="#input"><span>02</span> 选对文件</a>
     <a href="#text"><span>02b</span> 打开设备 TXT</a>
     <a href="#fit"><span>03</span> 从一个点到一张寿命图</a>
     <a href="#protocol"><span>03b</span> 核对窗口和算法</a>
+    <a href="#joint"><span>03c</span> 动力学与重开</a>
     <a href="#point"><span>04</span> 找回图上某一点的数据</a>
     <a href="#tiff"><span>05</span> 处理 TIFF 和直方图</a>
     <a href="#figure"><span>06</span> 导出图片</a>
@@ -77,7 +81,7 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
       <li><b>打开工作台。</b> 默认会打开本机浏览器窗口。若窗口没出现，将终端里从 <code>http://127.0.0.1:</code> 开始、含 <code>#</code> 后会话标识的完整地址复制到 Edge 或 Chrome。端口是临时的，不要分享地址。</li>
       <li><b>在螺旋光场中点一个像素。</b> 左图是全记录的光子总数，右图是示例的寿命估计。下方蓝点是衰减计数，橙线为拟合，残差在其下。点曲线下的数值可打开参数表。</li>
       <li><b>试一次导出。</b> 点右上「导出结果」，选左图的「数值 TIFF」或「矩阵 CSV」。浏览器下载区显示文件名；默认目录依赖浏览器设置。</li>
-      <li><b>再试双通道。</b> 「打开数据 → 晶粒镶嵌」，在左边切至 <b>Ch 2</b>。该合成示例默认双指数。切换右图图层可分别看平均寿命、分量与拟合状态。</li>
+      <li><b>再试双通道。</b> 「打开数据 → 晶粒镶嵌」，在左边切至 <b>Ch 2</b>。该示例含两个寿命分量，请手选双指数并拟合全图。切换右图图层可分别看平均寿命、分量与拟合状态。</li>
     </ol>
     <div class="tiles">
       <div class="tile"><span class="tag">HELIX · 单通道</span><h3>螺旋光场</h3><p>96 × 72 像素，256 个微时间道。用一个指数分量认识点选、拟合门和残差。</p></div>
@@ -87,6 +91,44 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
     <div class="note"><b>本机处理。</b> 工作台不把扫描发送到外部服务。浏览器选择的原始数据只进入本机临时副本，不覆盖原件。先导出再切换文件、通道、时刻或退出。</div>
   </section>
 
+  <section class="chapter" id="engines" data-terms="Native ISS VistaVision Tail DLL CPU 引擎 设置 目录 对照 标出拟合不良点">
+    <header class="ch-head"><span class="number">01a</span><h2>选择拟合引擎</h2></header>
+    <p class="lead">日常处理直接选 Native。便携版无需原厂文件，选择指数和时间窗后即可开始。</p>
+    <ol class="steps">
+      <li>需要 ISS 时，点击左侧「配置 ISS」，也可在「设置」中找到 ISS VistaVision Tail。选择自己有权使用的完整安装目录。许可允许时，可将同版组件和依赖放到程序同级的 <code>engines/ISS/</code>。源码版用项目根目录下的同名目录。</li>
+      <li>先确认信任目录中的本机文件，再选「本次会话启用」。拟合引擎切至 ISS 后才会请求原厂计算。在配置中可停用。目录只留在本次会话，重开 ISS 工作区时先启用相同安装。</li>
+      <li>ISS 需要 Windows x64、.NET Framework 4.x、支持 64 位的组件。目录中至少需要下列文件，同版其他依赖也可能必需。程序包只提供 PL1 自己的数值宿主，不含原厂 DLL。</li>
+    </ol>
+    <pre><code>ISS.Vista.Data.Analysis.LifetimeFit.dll
+ISS.Vista.Data.Main.dll
+ISS.Micro.Foundation.dll
+ISS.Micro.MathStats.dll</code></pre>
+    <p class="prose">ISS 使用 CPU、实测加权 WLS、固定 1–3 指数、手动共用时间窗。T₁、T₂ 必须对齐完整组，程序在调整前列出向内对齐的实际边界。支持联合或已知背景、手填初值及寿命范围。Fix、参考暗窗、外推、自定义振幅范围与迭代数请使用 Native。缺依赖或接口不兼容时保留错误提示，不会替你换引擎。</p>
+    <p class="prose">「实验性功能 → 双引擎对照」可叠加单点曲线，对照整图并导出。差值为 ISS 减 Native，只统计共同有效像素的窗首强度加权寿命。原厂原始振幅按窗内首个最高组的每组计数保存，可比值另换算到窗首原生道。不能重建时只保留原厂输出及异常原因。</p>
+    <p class="prose">自动寿命范围从 0.1 个分组宽度到窗口时长的 20 倍，始终为正值。手填上下限优先。旧版范围可在参数范围与计算后端中选择。新版由使用者在本机手动验收，未认证特定原厂版本。</p>
+  </section>
+  <section class="chapter" id="desktop28" data-terms="Fix 初值 Fraction Alpha 关联图 回投 科研绘图 工作区">
+    <header class="ch-head"><span class="number">01b</span><h2>参数表与科研绘图</h2></header>
+    <ol class="steps">
+      <li>默认 1×1、自动背景、实测加权 WLS、单指数。按需选择双或三指数。直接输入 ns 或拖动两条竖线，检查原生边界和时间分辨率。</li>
+      <li>Tau 用 ns，Amplitude 为 T₁ 处每原始道计数。留空自动估计，手填作为初值。展开「初值与 Fix」可编辑。Native 只固定勾选的 Fix 项。Alpha 按振幅、Fraction 按振幅乘寿命归一化。</li>
+      <li>拟合全图后右图默认强度加权平均寿命。切换分量图或状态图。FLIM Phasor 与关联图均支持拖圈、调整、反查像素和导出。</li>
+      <li>在科研绘图中叠加最多六个点，导出 PNG、SVG、Origin 和参数汇总。半对数图可切换实测范围、完整理论尾部或手动范围。Y clipped 只裁剪图形，CSV 保留原值。</li>
+      <li>同一入口可切换地图与独立色条，设置区域、标尺和色板。工作区记录拟合设置、来源及绘图样式。先打开原件，再重开工作区复算并验证结果。</li>
+    </ol>
+  </section>
+  <section class="chapter" id="candidates" data-terms="触界 退化 异常候选 未收敛 末次迭代 显示背景线 Mapping">
+    <header class="ch-head"><span class="number">01c</span><h2>异常候选与背景线</h2></header>
+    <p class="lead">选点看曲线，整图决定哪些值进入统计。两者可以分开控制。</p>
+    <ol class="steps">
+      <li><b>查看标记像素。</b> 状态 4 代表触界，5 代表分量退化或信息不足。只要原模型能安全重建，就在即时、回放和放大图中显示原阶数候选。看参数表的上下界、低贡献、近重合对和详情。仅有整体信息矩阵异常时单独说明。</li>
+      <li><b>注意“未收敛·末次迭代”。</b> 这是状态 4 或 5 中的可回放子集。数值收敛、未收敛和全固定评估有各自的标记。异常候选不计为有效拟合，不提供对称标准误。纯状态 6 或没有可安全重建参数的像素保持空白。</li>
+      <li><b>包含有限候选。</b> 桌面新拟合默认开启。打开时参数地图、直方图、区域统计、关联图和相应导出会纳入这些值。切换不重算，不改原始光强、有效掩膜和状态。候选数已包括其中未收敛的末次迭代。</li>
+      <li><b>标出拟合不良点。</b> 一键将可回放异常候选涂成统一颜色，再点一次恢复。旁边可选颜色。开关只影响显示与按当前样式导出的图件，不会改变像素值、统计或 CSV、数值 TIFF。未计算时保留原始光强，无解保留无数据底色。</li>
+      <li><b>显示背景线。</b> 默认显示，主图与放大图同步。关闭后隐藏绿色虚线、标记和拖柄，不能误拖。背景值、拟合曲线和计数不变。科研绘图的背景单独设置。</li>
+      <li>工作区保存标记色、候选和背景线开关。重开原文件后再载入工作区。通过旧版 2.8.0 摘要校验时默认排除候选并显示背景线。参数、点 ZIP 和科研图注明异常状态。</li>
+    </ol>
+  </section>
   <section class="chapter" id="input" data-terms="TDFlim ISS VistaVision B&H SET SPC Core.xml XY XYt XZY XYZ 读数">
     <header class="ch-head"><span class="number">02</span><h2>选对文件</h2></header>
     <p class="lead">判断输入有没有原始衰减曲线，决定后续能做什么。若只拿到数值图，直接走 TIFF 路线。</p>
@@ -129,7 +171,7 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
     <p class="lead">先在亮区、暗区和边缘各点一个像素。看看衰减尾巴和残差，再决定用哪个时间窗跑整张图。</p>
     <ol class="steps">
       <li><b>先点选，后拟合。</b> 点击左图任意像素，按「拟合单点」。先选单指数；需要更高计数时，可明确启用 3×3 至 9×9 空间求和或框选，但这些结果未必代表同一个地点。</li>
-      <li>在「拟合区间」先用「逐点峰后 · 默认」。点一个像素时，它看这个点的曲线；框选时，它看框内合起来的曲线。跑全图时，各像素用自己的峰位。想从峰道开始，可以选「逐点峰道 · 从峰起」；做同一时间段的对照，改用全图共用起点或手动拖两条竖线。左边 T₁ 算在窗内，右边 T₂ 不算。曲线不必穿过最高的那个散点。要比较不同像素的多指数平均寿命或分量占比，最好用同一个合理的峰后窗复核；也可以切到实际起点图，先看对比是否受到不同窗首影响。</li>
+      <li>在左侧输入 T₁、T₂ 的 ns 数值，或移动衰减图两条竖线。显示实际采用的原生边界，含 T₁、不含 T₂。切换 Res 时保持代表点的实际时间范围。默认各像素共用时间窗，逐点峰后在「寻峰与跟峰」中另选。</li>
       <li>背景先用「自动 · 逐点联合拟合」，让原始计数决定尾部有多高。对数图里落在 1 的蓝点只代表那些道各收到 1 个光子；没收到光子的道也要算。真有一段只有背景光，可以选「参考暗窗 · 联合估计」并把暗窗与拟合窗分开。只有已经知道每像素、每原生道的暗计数时，才用固定值。</li>
       <li>1024 道挤在一起时，先看曲线概览，再放大检查原始点和残差。概览是为了看清，显示分组不会改拟合或 CSV。左栏的 Res 才是计算设置：例如原生 1024 道选 256，相当于把相邻 4 道合起来拟合。</li>
       <li>单点结果看着合理，再点「拟合全图」，从右图标题切换平均寿命、分量、背景和状态。亮区、暗区或边界看着不对，先查选窗和计数；不建议只靠增加指数项来改善曲线。取消计算时，上一轮已完成的结果会保留。</li>
@@ -158,9 +200,9 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
       <text x="582" y="73" fill="var(--second)" font-size="14">衰减观测</text>
       <text x="582" y="96" fill="var(--second)" font-size="14">尾段模型</text>
     </svg><figcaption>概念示意：在峰后模型适用区间进行尾段估计。示意不是实测曲线，不能据图选通用时间门。</figcaption></figure>
-    <p class="prose"><b>选了三指数，为什么只有两项？</b> 新打开的原始文件默认把所选阶数当成上限。点曲线底部的数值，看同一段计数上的一、二、三阶是否分别通过筛查。有效模型中 BIC 较小者优先。只想检验三阶时，选「固定三指数 · 不降阶」；如果这次没解，就保留失败原因。不要拿改变窗口、背景方案或采样范围前后的 BIC 作比较。</p>
+    <p class="prose"><b>手选几项就计算几项。</b> 无效像素保留失败状态。只有通过实验性功能明确选用 Poisson 同窗 BIC 时，才会比较不同阶数。下图是该选项的早期合成演示。</p>
     <figure class="media"><img loading="lazy" width="1366" height="768" src="assets/synthetic-model-selection.png" alt="合成样本同窗对比表，二阶被采用"><figcaption><span><b>图 00b</b>　数值有效和最终采用是两列不同的结果。标准误很大时，即使采用了三项，也要谨慎。</span><button type="button" class="zoom" hidden>放大图示</button></figcaption></figure>
-    <p class="prose">选到 τ₃ 时，浅色代表用了较低阶，棋盘格表示没有有效结果。先看「实际指数阶数」和「最高阶原始状态」：5 表示分量难以分开，6 表示迭代没能收敛，11 则是时间组不够。可试算 5 × 5 邻域，但不能把邻域的高计数结果当作一个像素的测量。</p>
+    <p class="prose">使用实验性选阶模式查看 τ₃ 时，浅色代表用了较低阶，棋盘格表示没有有效结果。先看「实际指数阶数」和「最高阶原始状态」：5 表示分量难以分开，6 表示迭代没能收敛，11 则是时间组不够。可试算 5 × 5 邻域，但不能把邻域的高计数结果当作一个像素的测量。</p>
     <figure class="media"><img loading="lazy" width="1500" height="924" src="assets/synthetic-missing-component.png" alt="第三个寿命图中，浅色与棋盘格分别表示没有采用第三项和像素无效"><figcaption><span><b>图 00c</b>　专门构造的合成示例。没有采用的分量与真正失败的拟合都不填成 0 ns。</span><button type="button" class="zoom" hidden>放大图示</button></figcaption></figure>
         <details><summary>平均寿命、各分量和拟合状态分别表示什么？</summary>
     <div class="table-holder" tabindex="0" aria-label="寿命与拟合诊断字段"><table>
@@ -170,29 +212,36 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
         <tr><td>强度加权寿命 τ<sub>i</sub></td><td>Σ Aᵢτᵢ² / Σ Aᵢτᵢ。</td><td>按各分量外推的积分权重加权，单指数时与 τ<sub>a</sub> 相同。</td></tr>
         <tr><td>分量 τᵢ、Aᵢ、αᵢ、fᵢ</td><td>寿命、窗首振幅及振幅／积分占比；拟合分量按寿命从短到长排序。</td><td>不直接等同于化学种类。不要跨不同窗口、Res 或空间求和方式比较分量占比。</td></tr>
         <tr><td>标准误、D/ν、BIC</td><td>局部 Fisher 标准误、Poisson 偏差除自由度，以及相对模型指标。</td><td>误差接近 τ 提示弱约束。比较 BIC 要用同一窗口、同一数据分组及空间支持；D/ν 不是 R²。</td></tr>
-        <tr><td>有效掩膜与状态码</td><td>0 号状态为通过计算检查。其他状态说明光子数、边界、不可分辨、未收敛等。</td><td>无效寿命是 NaN，不被冒充为 0 ns。可通过状态图定位失败区域。</td></tr>
+        <tr><td>有效掩膜与状态码</td><td>0 号状态为通过计算检查。其他状态说明光子数、边界、不可分辨、未收敛等。</td><td>被排除的值为 NaN，纳入的异常候选仍无效。可通过状态图定位失败区域。</td></tr>
       </tbody>
     </table></div></details>
-    <div class="note warn"><b>默认是独立的 Poisson 尾段拟合。</b> 模型为常数背景加一至三项指数，不做仪器响应函数（IRF）再卷积，也不是厂商 Marquardt–Levenberg 流程的复刻。同一光强不保证寿命逐像素一致。</div>
+    <div class="note warn"><b>默认实测加权 WLS。光子稀少时可切换 Poisson 核对。</b> 模型为常数背景加一至三项指数，不做仪器响应函数（IRF）再卷积，也不是厂商 Marquardt–Levenberg 流程的复刻。同一光强不保证寿命逐像素一致。</div>
   </section>
 
   <section class="chapter" id="protocol" data-terms="协议 暗计数 少光子试配 选窗与对照 BIC Poisson WLS 实测加权 导出轴 整组 外推 试算敏感性 配方 拟合范围 门起点">
     <header class="ch-head"><span class="number">03b</span><h2>怎样核对窗口和算法</h2></header>
     <p class="lead">先解释自己的计数，再对照设备。前者通常从 Poisson 与联合背景开始，后者要把帧、求和邻域、时间分组、拟合窗、权重和寿命定义一项项对齐。</p>
-    <p class="prose">从左栏打开「选窗与对照」。先看一个点，点「试算敏感性」。光子稀少时可先用「少光子试配」填入一组设置：3 × 3 求和、逐点峰后按整组、Poisson、联合背景、同窗比较至三阶。只有点「应用到当前点」才改变工作台参数；要出整图，请再点「拟合全图」。</p>
+    <p class="prose">从「实验性功能」打开选窗、配方与 BIC 选阶。先看一个点，点「试算敏感性」。光子稀少时可先用「少光子试配」填入一组设置：3 × 3 求和、逐点峰后按整组、Poisson、联合背景、同窗比较至三阶。只有点「应用到当前点」才改变工作台参数；要出整图，请再点「拟合全图」。</p>
     <figure class="media"><img loading="lazy" width="1440" height="900" src="assets/synthetic-protocol.png" alt="用合成数据对比起点、尾端和背景。先看结果怎样变，再决定用哪一组参数。"><figcaption><span><b>窗口</b>　用合成数据对比起点、尾端和背景。先看结果怎样变，再决定用哪一组参数。</span><button type="button" class="zoom" hidden>放大图示</button></figcaption></figure>
     <ul class="points">
-      <li><b>找峰与选窗。</b> 默认逐点峰后从峰位 p 加一个合并宽度 r 起算；按整组时，从道 0 分组，跳过包含峰的那组。例如 p=53、r=4，前者从 57 开始，后者从 56 开始。从峰本身起算也可以，但要检查仪器响应。手动区间 [56,336) 在 r=4 时等于 [14,84) 组，最后一组编号 83。</li>
+      <li><b>找峰与选窗。</b> 选择逐点跟峰时，逐点峰后从峰位 p 加一个合并宽度 r 起算；按整组时，从道 0 分组，跳过包含峰的那组。例如 p=53、r=4，前者从 57 开始，后者从 56 开始。从峰本身起算也可以，但要检查仪器响应。手动区间 [56,336) 在 r=4 时等于 [14,84) 组，最后一组编号 83。</li>
       <li><b>看尾部。</b> 试算在不同起点、同一条曲线上把各项振幅衰减至共同时刻再比较。另一个试算保留末尾约八分之一的组不参与求解，用前段预测尾段总数。不据此自动缩窗。若尾端仍有慢分量，强行画水平会改变模型。</li>
       <li><b>核对暗计数。</b> 如果只有一条亮场曲线，先联合估计非负背景 B。峰前可能有上次脉冲的余辉。即使没有趋势警告，也不等于找到了纯暗场。只有另有依据时才使用固定值或独立、无信号的参考窗。</li>
       <li><b>查空间混合。</b> 3 × 3 是对九个像素先求和再拟合，在角点只剩四个。大邻域能多收光子，也会混入附近的不同成分。试算若已框选范围，则求和框内像素，不再扩圈。</li>
     </ul>
-    <p class="prose"><b>另一种拟合权重。</b> 对照高计数数据时，可以固定阶数，改用实测加权 WLS，最小化 W = Σ(y−模型)²/max(y,1)。零组保留。低计数时可能有偏差。<code>wls_reduced</code> 给出 W 除以自由度，<code>quality</code> 始终给出当前解的 Poisson 偏差除以自由度。WLS 不用 Poisson BIC 选阶。</p>
+    <p class="prose"><b>另一种拟合权重。</b> 固定阶数默认采用实测加权 WLS，最小化 W = Σ(y−模型)²/max(y,1)。零组保留。低计数时可能有偏差。<code>wls_reduced</code> 给出 W 除以自由度，<code>quality</code> 始终给出当前解的 Poisson 偏差除以自由度。WLS 不用 Poisson BIC 选阶。</p>
     <p class="prose"><b>两个软件都贴合了曲线，寿命怎么还不一样？</b> 先看平均的起点。普通 <code>tau_int</code> 用门起点振幅。若另一套软件先把振幅外推到时间轴零点，再按含首尾标签的横轴、按强度加权，固定阶数并设手动整组窗口，勾选「另算对照寿命」，看 <code>tau_export_int</code>。它不替换常规图层，也不改变拟合。</p>
     <div class="note warn"><b>外推的代价。</b> ADC 道 0 未必是激发时刻。<code>origin_decades</code> 为 3 表示快慢振幅比在外推中变了约一千倍。<code>tau_export_se</code> 接近寿命本身时，对照值可能很不稳定。标准误是局部诊断，在参数边界不能直接当置信区间。</div>
     <p class="prose"><b>下次复用。</b> 点「保存配方」得到 JSON。换原始文件后先自己选择通道、帧和位置，再读取配方、试算、应用、拟合。配方校验道数和道宽，但不含原始计数、文件位置、帧号、选点或后端。道宽相同不代表设备设置相同。</p>
   </section>
 
+  <section class="chapter" id="joint" data-terms="共同窗 留出 光子 IRF 亚道偏移 工作区 ROI 跨帧">
+    <h2>单像素、动力学与工作区</h2>
+    <p class="prose">默认 1×1。先区分原始最高点及并列、固定网格最高组、邻道支持峰、全图参考峰和实际 T₁。主图固定 ADC 分组，核对求解器时切换至拟合组。短组可按实际道数换算。新模式能单独设置搜索区、定位组宽和有符号偏移。</p>
+    <p class="prose">在选窗与对照中比较同窗单、双指数及四类残差。光子留出按 80/20 切分后重新寻峰和拟合。可靠性图 0 表示无效，1 表示需复核，2 表示未触发当前警告。不要用插值替代失败值。</p>
+    <p class="prose">“实验性功能 → 动力学与 IRF”按共同时间窗逐像素拟合，跨帧共享参数前请确认位置配准和时钟。各像素保留独立振幅与背景。可选指数尾段、拉伸指数、上升与衰减或独立 IRF 再卷积。拉伸指数的尺度不能直接解释为平均寿命。上升模型需要包含激发起点。周期再卷积限完整记录等于一次激发周期。缺少独立校准时请使用尾拟合。</p>
+    <p class="prose">可保存工作区，重新打开同一原始数据并选回同帧、同通道后验证重算。色标和高级分析报告须另存。批处理、校准文件及诊断位说明见随包的 docs/kinetics.md。图示沿用早期合成示例。</p>
+  </section>
   <section class="chapter" id="point" data-terms="单点 原始曲线 回放 选区 顶部右图 trace.csv parameters.csv trace.json">
     <header class="ch-head"><span class="number">04</span><h2>找回图上某一点的数据</h2></header>
     <p class="lead">对任意一个已拟合像素，拿到当时使用的曲线、参数和时间门。这样即使后来调整阈值或 Res，也能解释上一轮图上看到的值。</p>
@@ -303,7 +352,7 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
       <p>下载的便携 EXE 是 CPU 版。可在「帮助」里点「GitHub 下载 CUDA 源码包」，或<a href="https://github.com/Mr-NuLl-01/PL1_Process/archive/refs/heads/main.zip" rel="noreferrer noopener">下载主分支源码</a>。需要核对特定版本，请看<a href="https://github.com/Mr-NuLl-01/PL1_Process/releases" rel="noreferrer noopener">发布页</a>。解压到新目录。要用 CUDA，请用源码版和兼容的 NVIDIA 显卡、驱动。先运行 <code>start_windows.cmd</code>，让它建好环境，再退出软件。双击 <code>install_cuda12.cmd</code>，选 Y 安装 CUDA 12 对应的依赖；看到自检通过后，重新运行 <code>start_windows.cmd</code>。</p>
       <p>载入一张 TDFlim，在左栏「计算后端」选「CUDA · GPU」，然后点「拟合全图」。结果栏出现「全图 CUDA」才表示这次真用了 GPU。它并行处理的是这张图里每个像素的衰减，不用打开多张图；只看一个点时，CPU 通常就够。</p>
       <p>若自检提示失败，先核对 NVIDIA 驱动和所装 CuPy 是否匹配，不要在一个环境里混装多个 CuPy CUDA 版本。排查期间可以用 CPU。选「自动」时仍以结果栏显示的实际后端为准。</p></details>
-    <details><summary>寿命色图和厂商软件不完全一样</summary><p>先核对通道、方向、单位、起点、背景、空间支持和平均寿命定义。这里没有做 IRF 再卷积；仅比较整图中位数不能证明逐像素复现。请使用同尺寸数值 TIFF 和对照指标。</p></details>
+    <details><summary>寿命色图和厂商软件不完全一样</summary><p>先核对通道、方向、单位、起点、背景、空间支持和平均寿命定义。主地图仅使用尾拟合；仅比较整图中位数不能证明逐像素复现。请使用同尺寸数值 TIFF 和对照指标。</p></details>
     <details><summary>工作台断线或导出失败</summary><p>检查终端是否仍在、下载权限和磁盘可用空间。大数据可以单独导出需要的图层；切换数据前先保存。通常本机重开会生成新会话，不会恢复未导出结果。</p></details>
   </section>
 
@@ -319,10 +368,10 @@ dialog{padding:0;border:1px solid var(--rule);border-radius:12px;max-width:min(9
         <tr><td>实验性分析和界面</td><td><code>pl1/phasor.py</code>、<code>pl1/ffs.py</code>、<code>pl1/static/</code>。两类时间轴不混用。</td></tr>
       </tbody>
     </table></div>
-    <p class="prose">版本以程序的 <code>--version</code> 为准。本手册针对 <b>2.3.0</b>。Windows x64 的构建与验收情况以对应版本的发布记录为准。CPU 测试不等同于 CUDA 硬件验证。</p>
-    <p class="prose">以下链接仅在主动打开时联网：<a href="https://github.com/Mr-NuLl-01/PL1_Process">仓库</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/development.md">开发指南</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/format.md">格式说明</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/Phasor.md">FLIM 相量</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/ffs.md">FFS</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/actions/runs/49526273174">Windows 2.3.0 验收记录</a>。</p>
+    <p class="prose">版本以程序的 <code>--version</code> 为准。本手册针对 <b>2.9.0</b>。Windows x64 的构建与验收情况以对应版本的发布记录为准。CPU 测试不等同于 CUDA 硬件验证。</p>
+    <p class="prose">以下链接仅在主动打开时联网：<a href="https://github.com/Mr-NuLl-01/PL1_Process">仓库</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/development.md">开发指南</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/format.md">格式说明</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/Phasor.md">FLIM 相量</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/blob/main/docs/ffs.md">FFS</a> · <a href="https://github.com/Mr-NuLl-01/PL1_Process/actions/runs/49526273174">Windows 2.9.0 验收记录</a>。</p>
   </section>
-  <footer class="end"><a href="#top">返回开头 ↑</a><p>PL1 Process 2.3.0 · 中文离线手册。打开本文件即可阅读，搜索、放大与打印不依赖外部服务。所有截图及实验示例均来自原生合成数据。</p></footer>
+  <footer class="end"><a href="#top">返回开头 ↑</a><p>PL1 Process 2.9.0 · 中文离线手册。打开本文件即可阅读，搜索、放大与打印不依赖外部服务。所有截图及实验示例均来自原生合成数据。</p></footer>
 </main>
 </div>
 <dialog id="viewer" aria-label="放大图示">
